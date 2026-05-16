@@ -20,9 +20,9 @@ import {
 /**
  * Preview the current compaction plan without recording a request.
  *
- * Returns a plan whenever the active catalog has a tier overflow, regardless
- * of whether `compactionWantedAt` is set. The `queued` field indicates
- * whether a background compaction request is already recorded.
+ * Returns a concrete automatic plan only when a compactable tier has a safe
+ * bounded source window. An overflowing tier can still report `blocked` when
+ * automatic queue maintenance would exceed the configured in-code budget.
  */
 export async function previewCompactionState(args: {
   ctx: DurableObjectState;
@@ -33,7 +33,32 @@ export async function previewCompactionState(args: {
   const context = await loadCompactionContext(args);
   const queued = typeof context.wantedAt === "number";
 
-  if (!context.plan) {
+  if (context.selection.status === "blocked") {
+    args.logger?.warn("compaction:preview-blocked", {
+      queued,
+      reason: context.selection.blocked.reason,
+      sourceTier: context.selection.blocked.sourceTier,
+      activePackCount: context.selection.blocked.activePackCount,
+      maxSourceObjects: context.selection.blocked.maxSourceObjects,
+      maxSourceBytes: context.selection.blocked.maxSourceBytes,
+      smallestWindowObjects: context.selection.blocked.smallestWindowObjects,
+      smallestWindowBytes: context.selection.blocked.smallestWindowBytes,
+    });
+    return {
+      action: "preview",
+      status: "blocked",
+      queued,
+      wantedAt: context.wantedAt,
+      activeCatalog: context.activeCatalog,
+      packCatalogVersion: context.packCatalogVersion,
+      blocked: context.selection.blocked,
+      reason: context.selection.blocked.reason,
+      message:
+        "Automatic compaction is blocked because no safe source-pack window fits the bounded maintenance budget.",
+    };
+  }
+
+  if (context.selection.status === "no_work") {
     args.logger?.info("compaction:preview-no-work", {
       reason: "below-threshold",
       queued,
@@ -50,11 +75,12 @@ export async function previewCompactionState(args: {
     };
   }
 
+  const plan = context.selection.plan;
   args.logger?.info("compaction:preview", {
     queued,
-    sourceTier: context.plan.sourceTier,
-    targetTier: context.plan.targetTier,
-    sourceCount: context.plan.sourcePacks.length,
+    sourceTier: plan.sourceTier,
+    targetTier: plan.targetTier,
+    sourceCount: plan.sourcePacks.length,
   });
   return {
     action: "preview",
@@ -63,7 +89,7 @@ export async function previewCompactionState(args: {
     wantedAt: context.wantedAt,
     activeCatalog: context.activeCatalog,
     packCatalogVersion: context.packCatalogVersion,
-    plan: context.plan,
+    plan,
     message: "The active pack catalog has compactable tiers.",
   };
 }
@@ -71,8 +97,8 @@ export async function previewCompactionState(args: {
 /**
  * Record a compaction request and schedule background work.
  *
- * Only succeeds when the active catalog actually has a tier overflow.
- * Clears stale `compactionWantedAt` when no plan exists.
+ * Only queues work when the active catalog has a bounded automatic plan.
+ * Clears stale `compactionWantedAt` when no safe plan exists.
  */
 export async function requestCompactionState(args: {
   ctx: DurableObjectState;
@@ -82,7 +108,34 @@ export async function requestCompactionState(args: {
 }): Promise<RequestCompactionResult> {
   const context = await loadCompactionContext(args);
 
-  if (!context.plan) {
+  if (context.selection.status === "blocked") {
+    if (typeof context.wantedAt === "number") {
+      await context.store.delete("compactionWantedAt");
+    }
+    args.logger?.warn("compaction:request-blocked", {
+      reason: context.selection.blocked.reason,
+      sourceTier: context.selection.blocked.sourceTier,
+      activePackCount: context.selection.blocked.activePackCount,
+      maxSourceObjects: context.selection.blocked.maxSourceObjects,
+      maxSourceBytes: context.selection.blocked.maxSourceBytes,
+      smallestWindowObjects: context.selection.blocked.smallestWindowObjects,
+      smallestWindowBytes: context.selection.blocked.smallestWindowBytes,
+    });
+    return {
+      action: "request",
+      status: "blocked",
+      queued: false,
+      shouldEnqueue: false,
+      activeCatalog: context.activeCatalog,
+      packCatalogVersion: context.packCatalogVersion,
+      blocked: context.selection.blocked,
+      reason: context.selection.blocked.reason,
+      message:
+        "Automatic compaction is blocked because no safe source-pack window fits the bounded maintenance budget.",
+    };
+  }
+
+  if (context.selection.status === "no_work") {
     if (typeof context.wantedAt === "number") {
       await context.store.delete("compactionWantedAt");
     }
@@ -99,15 +152,16 @@ export async function requestCompactionState(args: {
     };
   }
 
+  const plan = context.selection.plan;
   const wantedAt = Date.now();
   await context.store.put("compactionWantedAt", wantedAt);
   await scheduleCompactionWake(args.ctx, args.env);
 
   args.logger?.info("compaction:request", {
     wantedAt,
-    sourceTier: context.plan.sourceTier,
-    targetTier: context.plan.targetTier,
-    sourceCount: context.plan.sourcePacks.length,
+    sourceTier: plan.sourceTier,
+    targetTier: plan.targetTier,
+    sourceCount: plan.sourcePacks.length,
   });
   return {
     action: "request",
@@ -117,7 +171,7 @@ export async function requestCompactionState(args: {
     wantedAt,
     activeCatalog: context.activeCatalog,
     packCatalogVersion: context.packCatalogVersion,
-    plan: context.plan,
+    plan,
     message: "Recorded a compaction request for this repository and queued background work.",
   };
 }

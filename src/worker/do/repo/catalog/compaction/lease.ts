@@ -28,8 +28,7 @@ import {
 } from "../shared";
 import { activeLeaseOrUndefined } from "../activity";
 import {
-  selectCompactionPlan,
-  catalogNeedsCompaction,
+  selectCompactionWork,
   scheduleCompactionWake,
   scheduleCompactionAlarm,
   rowsMatchForCommit,
@@ -41,8 +40,8 @@ import {
  * Acquire a compaction lease and select source packs for compaction.
  *
  * Rejects when: no compaction request is recorded, a receive or compaction
- * lease is already active, or the active catalog is already within the
- * compaction policy.
+ * lease is already active, the catalog is already within policy, or every
+ * automatic source window is too expensive for bounded queue maintenance.
  */
 export async function beginCompactionState(args: {
   ctx: DurableObjectState;
@@ -88,8 +87,29 @@ export async function beginCompactionState(args: {
   }
 
   const activeCatalog = await getActivePackCatalogSnapshot(args.ctx);
-  const plan = selectCompactionPlan(activeCatalog);
-  if (!plan) {
+  const selection = selectCompactionWork(activeCatalog);
+  if (selection.status === "blocked") {
+    await store.delete("compactionWantedAt");
+    args.logger?.warn("compaction:begin-blocked", {
+      reason: selection.blocked.reason,
+      sourceTier: selection.blocked.sourceTier,
+      activePackCount: selection.blocked.activePackCount,
+      maxSourceObjects: selection.blocked.maxSourceObjects,
+      maxSourceBytes: selection.blocked.maxSourceBytes,
+      smallestWindowObjects: selection.blocked.smallestWindowObjects,
+      smallestWindowBytes: selection.blocked.smallestWindowBytes,
+    });
+    return {
+      ok: false,
+      status: "no_work",
+      reason: selection.blocked.reason,
+      blocked: selection.blocked,
+      message:
+        "Automatic compaction is blocked because no safe source-pack window fits the bounded maintenance budget.",
+    };
+  }
+
+  if (selection.status === "no_work") {
     await store.delete("compactionWantedAt");
     args.logger?.info("compaction:begin-no-work", {
       reason: "below-threshold",
@@ -101,6 +121,7 @@ export async function beginCompactionState(args: {
       message: "The active pack catalog is already within the compaction policy.",
     };
   }
+  const plan = selection.plan;
 
   const lease: RepoLease = {
     token: crypto.randomUUID(),
@@ -224,12 +245,24 @@ export async function commitCompactionState(args: {
   const activeCatalog = await listActivePackCatalog(db);
   const nextPackCatalogVersion = await bumpPacksetVersion(store);
 
-  const shouldRequeue = catalogNeedsCompaction(activeCatalog);
+  const compactionSelection = selectCompactionWork(activeCatalog);
+  const shouldRequeue = compactionSelection.status === "ready";
   if (shouldRequeue) {
     await store.put("compactionWantedAt", Date.now());
     await scheduleCompactionWake(args.ctx, args.env);
   } else {
     await store.delete("compactionWantedAt");
+    if (compactionSelection.status === "blocked") {
+      args.logger?.warn("compaction:commit-requeue-blocked", {
+        reason: compactionSelection.blocked.reason,
+        sourceTier: compactionSelection.blocked.sourceTier,
+        activePackCount: compactionSelection.blocked.activePackCount,
+        maxSourceObjects: compactionSelection.blocked.maxSourceObjects,
+        maxSourceBytes: compactionSelection.blocked.maxSourceBytes,
+        smallestWindowObjects: compactionSelection.blocked.smallestWindowObjects,
+        smallestWindowBytes: compactionSelection.blocked.smallestWindowBytes,
+      });
+    }
   }
 
   await store.delete("compactLease");

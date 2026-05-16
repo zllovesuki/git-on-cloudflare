@@ -20,6 +20,13 @@ import { seedPackFirstRepo } from "./util/pack-first";
 import { indexTestPack } from "./util/test-indexer";
 import { decodeReportStatus, promoteToStreaming } from "./util/streaming-helpers";
 import { asTypedStorage, type RepoStateSchema } from "@/worker/do/repo/repoState";
+import {
+  getDb,
+  getPackCatalogRow,
+  listActivePackCatalog,
+  upsertPackCatalogRow,
+} from "@/worker/do/repo/db";
+import { AUTO_COMPACTION_MAX_SOURCE_OBJECTS } from "@/worker/do/repo/catalog/compaction/plan";
 import { createQueueSendResponse } from "./util/queue";
 import {
   compactOnce,
@@ -334,6 +341,96 @@ describe("streaming compaction", () => {
     expect(finalState.supersededPacks?.length).toBe(4);
 
     void stub;
+  });
+
+  it("skips an oversized base pack when compacting receive-pack overflow", async () => {
+    const owner = "o";
+    const repo = uniqueRepoId("stream-compaction-large-base");
+    const seededRepo = await setupRepoForTests(env, owner, repo);
+    const repoId = `${owner}/${repo}`;
+    const seeded = await seedPackFirstRepo(repoId);
+    await promoteToStreaming(owner, repo);
+
+    const pushed = await pushOverflowingStreamingHistory({
+      owner,
+      repo,
+      repoId,
+      startingCommitOid: seeded.nextCommit.oid,
+      updates: 4,
+    });
+
+    const basePackKey = seeded.packKeys[0];
+    if (!basePackKey) throw new Error("missing seeded base pack");
+    await runDOWithRetry(seeded.getStub, async (_instance, state) => {
+      const db = getDb(state.storage);
+      const baseRow = await getPackCatalogRow(db, basePackKey);
+      if (!baseRow) throw new Error("missing seeded base catalog row");
+      await upsertPackCatalogRow(db, {
+        ...baseRow,
+        objectCount: AUTO_COMPACTION_MAX_SOURCE_OBJECTS + 1,
+      });
+    });
+
+    const stub = getRepoStub(env, repoId);
+    const preview = await stub.previewCompaction();
+    expect(preview.status).toBe("ok");
+    expect(preview.plan?.sourcePacks.map((pack) => pack.seqLo)).toEqual([2, 3, 4, 5]);
+
+    const compacted = await compactOnce(repoId);
+    expect(compacted.acked).toBe(true);
+    expect(compacted.retried).toBe(false);
+
+    const stateAfterCompaction = await getDebugState(owner, repo, seededRepo.cookieHeader);
+    expect(stateAfterCompaction.compaction?.queued).toBe(false);
+    expect(stateAfterCompaction.activePacks?.some((pack) => pack.key === basePackKey)).toBe(true);
+    expect(stateAfterCompaction.supersededPacks?.some((pack) => pack.key === basePackKey)).toBe(
+      false
+    );
+    expect(stateAfterCompaction.supersededPacks?.length).toBe(4);
+
+    const rawResponse = await workerExports.default.fetch(
+      `https://example.com/${owner}/${repo}/raw?oid=${pushed.objectOids.at(-3)}&name=README.md`
+    );
+    expect(rawResponse.status).toBe(200);
+    expect(await rawResponse.text()).toBe("streaming update 3\n");
+  });
+
+  it("acks and clears queued compaction when every safe window is over budget", async () => {
+    const owner = "o";
+    const repo = uniqueRepoId("stream-compaction-blocked-budget");
+    const seededRepo = await setupRepoForTests(env, owner, repo);
+    const repoId = `${owner}/${repo}`;
+    const seeded = await seedPackFirstRepo(repoId);
+    await promoteToStreaming(owner, repo);
+
+    await pushOverflowingStreamingHistory({
+      owner,
+      repo,
+      repoId,
+      startingCommitOid: seeded.nextCommit.oid,
+      updates: 4,
+    });
+
+    await runDOWithRetry(seeded.getStub, async (_instance, state) => {
+      const db = getDb(state.storage);
+      const activeRows = await listActivePackCatalog(db);
+      const overBudgetPerPack = Math.floor(AUTO_COMPACTION_MAX_SOURCE_OBJECTS / 4) + 1;
+      for (const row of activeRows) {
+        await upsertPackCatalogRow(db, {
+          ...row,
+          objectCount: overBudgetPerPack,
+        });
+      }
+    });
+
+    const compacted = await compactOnce(repoId);
+    expect(compacted.acked).toBe(true);
+    expect(compacted.retried).toBe(false);
+
+    const stateAfterCompaction = await getDebugState(owner, repo, seededRepo.cookieHeader);
+    expect(stateAfterCompaction.compaction?.queued).toBe(false);
+    expect(stateAfterCompaction.activePacks?.length).toBe(5);
+    expect(stateAfterCompaction.supersededPacks?.length ?? 0).toBe(0);
   });
 
   it("admin remove deletes pack, idx, and ref sidecar for a superseded pack", async () => {

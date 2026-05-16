@@ -11,7 +11,7 @@ import {
 } from "@/worker/git/operations/validation";
 import { getDb, listActivePackCatalog, upsertPackCatalogRow } from "../db";
 import { DEFAULT_HEAD, bumpPacksetVersion, ensureRepoMetadataDefaults } from "./shared";
-import { catalogNeedsCompaction, scheduleCompactionWake } from "./compaction/plan";
+import { scheduleCompactionWake, selectCompactionWork } from "./compaction/plan";
 
 export type FinalizeReceiveResult =
   | {
@@ -129,10 +129,22 @@ export async function finalizeReceiveState(args: {
     await store.put("nextPackSeq", nextPackSeq + 1);
     const activeCatalog = await listActivePackCatalog(db);
     await bumpPacksetVersion(store);
-    shouldQueueCompaction = catalogNeedsCompaction(activeCatalog);
+    const compactionSelection = selectCompactionWork(activeCatalog);
+    shouldQueueCompaction = compactionSelection.status === "ready";
     if (shouldQueueCompaction) {
       await store.put("compactionWantedAt", Date.now());
       await scheduleCompactionWake(args.ctx, args.env);
+    } else if (compactionSelection.status === "blocked") {
+      await store.delete("compactionWantedAt");
+      args.logger?.warn("receive:compaction-blocked", {
+        reason: compactionSelection.blocked.reason,
+        sourceTier: compactionSelection.blocked.sourceTier,
+        activePackCount: compactionSelection.blocked.activePackCount,
+        maxSourceObjects: compactionSelection.blocked.maxSourceObjects,
+        maxSourceBytes: compactionSelection.blocked.maxSourceBytes,
+        smallestWindowObjects: compactionSelection.blocked.smallestWindowObjects,
+        smallestWindowBytes: compactionSelection.blocked.smallestWindowBytes,
+      });
     }
   }
 
