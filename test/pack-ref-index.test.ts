@@ -1,157 +1,43 @@
-import { assert, test } from "vitest";
+import { assert, expect, test } from "vitest";
 
 import { hexToBytes } from "@/worker/common";
-import { objTypeCode, type GitObjectType } from "@/worker/git/core";
-import type { IdxView } from "@/worker/git/object-store/types";
+import { concatChunks } from "@/worker/git/core";
 import {
+  getPackRefCount,
   getPackRefObjectType,
+  getPackRefRawRefAt,
   getPackRefRefsAt,
+  getPackRefTypeCode,
+  isPackRefVerified,
   PackRefsBuilder,
+  parsePackRefStream,
   parsePackRefView,
   parseTreeClosureRefs,
-  type PackRefSnapshotEntry,
+  visitPackRefRawRefsAt,
 } from "@/worker/git/pack/refIndex";
-import { allocateEntryTable, type PackEntryTable } from "@/worker/git/pack/indexer";
+import { allocateEntryTable } from "@/worker/git/pack/indexer/types";
+import { buildOidSortedEntryIndices } from "@/worker/git/pack/indexer/writeIdx";
 import { computeNeededFromPackRefs } from "@/worker/git/operations/fetch/refClosure";
+import {
+  buildPackRefSnapshotEntry,
+  makeIdxView,
+  oid,
+  oidFromNumber,
+  recordObject,
+  treePayload,
+} from "./util/pack-ref-index";
 
 const HEADER_BYTES = 60;
 
-function oid(prefix: string): string {
-  return prefix.padEnd(40, "0");
-}
-
-function oidFromNumber(value: number): string {
-  return value.toString(16).padStart(40, "0");
-}
-
-function makeIdxView(args: {
-  packKey: string;
-  count: number;
-  packSize: number;
-  packChecksum: Uint8Array;
-  idxChecksum: Uint8Array;
-  oids?: string[];
-}): IdxView {
-  const rawNames = new Uint8Array(args.count * 20);
-  const fanout = new Uint32Array(256);
-  const sortedOids = args.oids || Array.from({ length: args.count }, () => oid("00"));
-  if (sortedOids.length !== args.count) {
-    throw new Error("test idx view oid count mismatch");
-  }
-
-  const firstByteCounts = new Uint32Array(256);
-  for (let index = 0; index < sortedOids.length; index++) {
-    const oidBytes = hexToBytes(sortedOids[index]!);
-    rawNames.set(oidBytes, index * 20);
-    firstByteCounts[oidBytes[0] || 0]++;
-  }
-
-  let cumulative = 0;
-  for (let index = 0; index < fanout.length; index++) {
-    cumulative += firstByteCounts[index] || 0;
-    fanout[index] = cumulative;
-  }
-
-  return {
-    packKey: args.packKey,
-    count: args.count,
-    fanout,
-    rawNames,
-    offsets: new Float64Array(args.count),
-    nextOffsetByIndex: new Float64Array(args.count),
-    sortedOffsets: new Float64Array(args.count),
-    sortedOffsetIndices: new Uint32Array(args.count),
-    packSize: args.packSize,
-    packChecksum: args.packChecksum,
-    idxChecksum: args.idxChecksum,
-  };
-}
-
-function recordObject(args: {
-  table: PackEntryTable;
-  builder: PackRefsBuilder;
-  index: number;
-  oid: string;
-  type: GitObjectType;
-  payload: Uint8Array;
-}): void {
-  args.table.oids.set(hexToBytes(args.oid), args.index * 20);
-  args.table.objectTypes[args.index] = objTypeCode(args.type);
-  args.builder.recordObject(args.index, args.type, args.payload);
-}
-
-function buildPackRefSnapshotEntry(args: {
-  packKey: string;
-  objects: Array<{
-    oid: string;
-    type: GitObjectType;
-    payload: Uint8Array;
-  }>;
-}): PackRefSnapshotEntry {
-  const packChecksum = hexToBytes(oid("aa"));
-  const idxChecksum = hexToBytes(oid("bb"));
-  const packSize = Math.max(256, args.objects.length * 64);
-  const table = allocateEntryTable(args.objects.length);
-  const builder = new PackRefsBuilder(args.objects.length);
-
-  for (let index = 0; index < args.objects.length; index++) {
-    const object = args.objects[index]!;
-    recordObject({
-      table,
-      builder,
-      index,
-      oid: object.oid,
-      type: object.type,
-      payload: object.payload,
-    });
-  }
-
-  const sortedOids = args.objects.map((object) => object.oid).sort();
-  const idx = makeIdxView({
-    packKey: args.packKey,
-    count: args.objects.length,
-    packSize,
-    packChecksum,
-    idxChecksum,
-    oids: sortedOids,
+function sidecarChunks(bytes: Uint8Array, chunkSize: number): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        controller.enqueue(bytes.subarray(offset, offset + chunkSize));
+      }
+      controller.close();
+    },
   });
-  const built = builder.build({
-    table,
-    objectCount: args.objects.length,
-    packBytes: packSize,
-    packChecksum,
-    idxChecksum,
-  });
-  const parsed = parsePackRefView(args.packKey, built.bytes, idx);
-  if (parsed.type !== "Ready") {
-    throw new Error(`test sidecar failed to parse: ${parsed.type}`);
-  }
-
-  return {
-    packKey: args.packKey,
-    packBytes: packSize,
-    idx,
-    refs: parsed.view,
-  };
-}
-
-function treePayload(entries: Array<{ mode: string; name: string; oid: string }>): Uint8Array {
-  const encoder = new TextEncoder();
-  const parts: Uint8Array[] = [];
-  let total = 0;
-  for (const entry of entries) {
-    const header = encoder.encode(`${entry.mode} ${entry.name}`);
-    const oidBytes = hexToBytes(entry.oid);
-    parts.push(header, Uint8Array.from([0]), oidBytes);
-    total += header.byteLength + 1 + oidBytes.byteLength;
-  }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const part of parts) {
-    out.set(part, offset);
-    offset += part.byteLength;
-  }
-  return out;
 }
 
 function buildSampleRefIndex() {
@@ -212,6 +98,7 @@ function buildSampleRefIndex() {
     packSize,
     packChecksum,
     idxChecksum,
+    oids: [oid("10"), treeOid, oid("30"), blobOid],
   });
   const built = builder.build({
     table,
@@ -232,7 +119,12 @@ test("pack ref sidecar encodes and parses logical object refs", () => {
   if (parsed.type !== "Ready") return;
 
   assert.strictEqual(parsed.view.objectCount, 4);
-  assert.strictEqual(parsed.view.refStartsBytes.byteLength, 5 * 4);
+  assert.strictEqual(parsed.view.refStartsView.byteLength, 5 * 4);
+  assert.strictEqual(new DataView(built.bytes.buffer).getUint32(4), 2);
+  // Four idx rows, four int32 edges, three external OIDs and a CRC.
+  assert.strictEqual(built.refIndexBytes, HEADER_BYTES + 4 + 5 * 4 + 4 * 4 + 3 * 20 + 4);
+  assert.isFalse(isPackRefVerified(parsed.view, 0));
+  assert.isFalse(isPackRefVerified(parsed.view, 3));
   assert.strictEqual(getPackRefObjectType(parsed.view, 0), "commit");
   assert.deepEqual(getPackRefRefsAt(parsed.view, 0), [refs.treeOid, refs.parentOid]);
   assert.strictEqual(getPackRefObjectType(parsed.view, 1), "tree");
@@ -241,6 +133,19 @@ test("pack ref sidecar encodes and parses logical object refs", () => {
   assert.deepEqual(getPackRefRefsAt(parsed.view, 2), [refs.tagTargetOid]);
   assert.strictEqual(getPackRefObjectType(parsed.view, 3), "blob");
   assert.deepEqual(getPackRefRefsAt(parsed.view, 3), []);
+  const localRows: number[] = [];
+  visitPackRefRawRefsAt(parsed.view, 0, (bytes, offset) => {
+    if (bytes === idx.rawNames) localRows.push(offset / 20);
+  });
+  assert.deepEqual(localRows, [1]);
+});
+
+test("a truncated tree cannot be certified as a complete leaf", () => {
+  const tree = treePayload([{ mode: "100644", name: "lost", oid: oid("11") }]);
+  for (const bytes of [tree.subarray(0, 3), tree.subarray(0, -1)]) {
+    assert.throws(() => new PackRefsBuilder(1).recordObject(0, "tree", bytes), /malformed tree/);
+    assert.throws(() => parseTreeClosureRefs(bytes), /malformed tree/);
+  }
 });
 
 test("tree closure parser excludes gitlinks", () => {
@@ -291,6 +196,7 @@ test("pack ref sidecar keeps duplicate OID ordering deterministic", () => {
     packSize: 200,
     packChecksum,
     idxChecksum,
+    oids: [duplicateOid, duplicateOid],
   });
   const built = builder.build({
     table,
@@ -611,10 +517,18 @@ test("sidecar closure returns a retryable budget result at the missing ref cap",
   assert.strictEqual(closure.stats.missing, 1024);
 });
 
-test("pack ref sidecar parser rejects invalid artifacts", () => {
+test("flat and streamed sidecars reject the same invalid artifacts", async () => {
   const { built, idx } = buildSampleRefIndex();
+  const edgeStart = HEADER_BYTES + idx.count + (idx.count + 1) * 4;
   const cases: Array<{ name: string; mutate: (bytes: Uint8Array) => Uint8Array; reason: string }> =
     [
+      {
+        name: "truncated header",
+        mutate(bytes) {
+          return bytes.slice(0, HEADER_BYTES - 1);
+        },
+        reason: "truncated-header",
+      },
       {
         name: "bad magic",
         mutate(bytes) {
@@ -626,7 +540,7 @@ test("pack ref sidecar parser rejects invalid artifacts", () => {
       {
         name: "bad version",
         mutate(bytes) {
-          new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).setUint32(4, 2, false);
+          new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).setUint32(4, 3, false);
           return bytes;
         },
         reason: "bad-version",
@@ -672,6 +586,22 @@ test("pack ref sidecar parser rejects invalid artifacts", () => {
         reason: "invalid-type-code",
       },
       {
+        name: "unknown type flag",
+        mutate(bytes) {
+          bytes[HEADER_BYTES] |= 0x40;
+          return bytes;
+        },
+        reason: "invalid-type-code",
+      },
+      {
+        name: "unverified row marked verified",
+        mutate(bytes) {
+          bytes[HEADER_BYTES] |= 0x80;
+          return bytes;
+        },
+        reason: "ref-checksum-mismatch",
+      },
+      {
         name: "truncated type codes",
         mutate(bytes) {
           return bytes.slice(0, HEADER_BYTES + 1);
@@ -679,12 +609,27 @@ test("pack ref sidecar parser rejects invalid artifacts", () => {
         reason: "truncated-type-codes",
       },
       {
+        name: "truncated ref table",
+        mutate(bytes) {
+          return bytes.slice(0, HEADER_BYTES + idx.count + 1);
+        },
+        reason: "truncated-ref-starts",
+      },
+      {
+        name: "nonzero first offset with monotonic starts",
+        mutate(bytes) {
+          const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          dv.setUint32(HEADER_BYTES + idx.count, 1, false);
+          return bytes;
+        },
+        reason: "invalid-first-ref-offset",
+      },
+      {
         name: "non-monotonic starts",
         mutate(bytes) {
           const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
           const startsOffset = HEADER_BYTES + idx.count;
-          dv.setUint32(startsOffset, 2, false);
-          dv.setUint32(startsOffset + 4, 1, false);
+          dv.setUint32(startsOffset + 8, 1, false);
           return bytes;
         },
         reason: "non-monotonic-ref-starts",
@@ -699,6 +644,51 @@ test("pack ref sidecar parser rejects invalid artifacts", () => {
         },
         reason: "invalid-final-ref-offset",
       },
+      {
+        name: "local target past the last idx row",
+        mutate(bytes) {
+          new DataView(bytes.buffer).setInt32(edgeStart, idx.count);
+          return bytes;
+        },
+        reason: "invalid-ref-target",
+      },
+      {
+        name: "external target past the last dictionary row",
+        mutate(bytes) {
+          new DataView(bytes.buffer).setInt32(edgeStart, -4);
+          return bytes;
+        },
+        reason: "invalid-ref-target",
+      },
+      {
+        name: "valid row substituted for another target",
+        mutate(bytes) {
+          new DataView(bytes.buffer).setInt32(edgeStart, 0);
+          return bytes;
+        },
+        reason: "ref-checksum-mismatch",
+      },
+      {
+        name: "external OID changed",
+        mutate(bytes) {
+          bytes[edgeStart + 4 * built.refCount] ^= 1;
+          return bytes;
+        },
+        reason: "ref-checksum-mismatch",
+      },
+      {
+        name: "truncated dictionary",
+        mutate: (bytes) => bytes.slice(0, -1),
+        reason: "invalid-final-ref-offset",
+      },
+      {
+        name: "changed CRC",
+        mutate(bytes) {
+          bytes[bytes.length - 1] ^= 1;
+          return bytes;
+        },
+        reason: "ref-checksum-mismatch",
+      },
     ];
 
   for (const entry of cases) {
@@ -708,5 +698,297 @@ test("pack ref sidecar parser rejects invalid artifacts", () => {
     if (parsed.type === "Invalid") {
       assert.strictEqual(parsed.reason, entry.reason, entry.name);
     }
+    const streamed = await parsePackRefStream(
+      idx.packKey,
+      sidecarChunks(mutated, 7),
+      idx,
+      mutated.length
+    );
+    assert.deepEqual(streamed, parsed, entry.name);
   }
+});
+
+test("streamed sidecars preserve OIDs split at arbitrary boundaries and check the body length", async () => {
+  const { built, idx, refs } = buildSampleRefIndex();
+  for (const chunkSize of [1, 7, 20, 83, built.bytes.length]) {
+    const parsed = await parsePackRefStream(
+      idx.packKey,
+      sidecarChunks(built.bytes, chunkSize),
+      idx,
+      built.bytes.length
+    );
+    assert.strictEqual(parsed.type, "Ready");
+    if (parsed.type !== "Ready") return;
+    assert.strictEqual(getPackRefObjectType(parsed.view, 0), "commit");
+    assert.deepEqual(getPackRefRefsAt(parsed.view, 0), [refs.treeOid, refs.parentOid]);
+    assert.deepEqual(getPackRefRawRefAt(parsed.view, 0, 1), hexToBytes(refs.parentOid));
+    assert.deepEqual(getPackRefRefsAt(parsed.view, 1), [refs.fileOid]);
+    assert.deepEqual(getPackRefRefsAt(parsed.view, 2), [refs.tagTargetOid]);
+    assert.deepEqual(getPackRefRefsAt(parsed.view, 3), []);
+  }
+  for (const body of [built.bytes.slice(0, -1), new Uint8Array([...built.bytes, 0])]) {
+    const result = await parsePackRefStream(
+      idx.packKey,
+      sidecarChunks(body, 7),
+      idx,
+      built.bytes.length
+    );
+    assert.deepEqual(result, {
+      type: "Invalid",
+      kind: "corrupt",
+      reason: "invalid-final-ref-offset",
+    });
+  }
+});
+
+test("aborting a pending sidecar read cancels the reader even after the last edge", async () => {
+  const { built, idx } = buildSampleRefIndex();
+  const abort = new AbortController();
+  const reason = new Error("fetch cancelled");
+  let cancelled: unknown;
+  const body = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        controller.enqueue(built.bytes);
+      },
+      pull() {
+        // The bytes are complete, but EOF is still pending.
+        abort.abort(reason);
+      },
+      cancel(error) {
+        cancelled = error;
+      },
+    },
+    { highWaterMark: 0 }
+  );
+  await expect(
+    parsePackRefStream(idx.packKey, body, idx, built.bytes.length, abort.signal)
+  ).rejects.toBe(reason);
+  assert.strictEqual(cancelled, reason);
+  assert.isFalse(body.locked);
+});
+
+test("staged, legacy and compact edges preserve idx order across delayed and duplicate entries", async () => {
+  const table = allocateEntryTable(4);
+  const builder = new PackRefsBuilder(table.count);
+  const blob = oid("10");
+  const commit = oid("20");
+  const tree = oid("30");
+  const parent = oid("40");
+  const secondParent = oid("50");
+  const external = oid("60");
+  const packChecksum = oid("aa");
+  const idxChecksum = oid("bb");
+  const encoder = new TextEncoder();
+
+  // Resolution order, pack order and OID order all differ.
+  recordObject({
+    table,
+    builder,
+    index: 2,
+    oid: commit,
+    type: "commit",
+    payload: encoder.encode(`tree ${tree}\nparent ${parent}\nparent ${secondParent}\n\nmerge\n`),
+  });
+  const entries = treePayload([
+    { mode: "100644", name: "a", oid: blob },
+    { mode: "100644", name: "b", oid: external },
+    { mode: "160000", name: "c", oid: oid("70") },
+    { mode: "100644", name: "d", oid: blob },
+    { mode: "100644", name: "e", oid: external },
+  ]);
+  recordObject({ table, builder, index: 0, oid: tree, type: "tree", payload: entries });
+  entries.fill(0); // The inflator may immediately reuse its payload buffer.
+  for (const index of [3, 1]) {
+    recordObject({ table, builder, index, oid: blob, type: "blob", payload: new Uint8Array(0) });
+  }
+
+  const sortedIndices = buildOidSortedEntryIndices(table, table.count);
+  assert.deepEqual(Array.from(sortedIndices), [1, 3, 2, 0]);
+  const prepared = builder.prepare({
+    table,
+    objectCount: table.count,
+    sortedIndices,
+    packBytes: 1024,
+    packChecksum: hexToBytes(packChecksum),
+    idxChecksum: hexToBytes(idxChecksum),
+  });
+  const { newRefs } = prepared;
+  assert.strictEqual(newRefs.externalCount, 3);
+  assert.strictEqual(newRefs.getObjectType(2), "commit");
+  assert.strictEqual(newRefs.getRefIndexAt(2, 0), 3);
+  assert.strictEqual(newRefs.getRefIndexAt(3, 0), 0);
+  assert.strictEqual(newRefs.getRefIndexAt(3, 2), 0);
+  const outside = newRefs.getRefIndexAt(3, 1);
+  assert.isDefined(outside);
+  assert.isBelow(outside, 0);
+  assert.strictEqual(newRefs.getRefIndexAt(3, 3), outside);
+  assert.notStrictEqual(newRefs.getRefIndexAt(2, 1), outside);
+  assert.deepEqual(newRefs.getRawRefAt(3, 1), hexToBytes(external));
+  assert.isUndefined(newRefs.getRefIndexAt(3, 4));
+  assert.isUndefined(newRefs.getRawRefAt(0, 0));
+
+  // A real v1 byte layout with repeated external OIDs and no proof bits.
+  const legacy = hexToBytes(
+    "5052454600000001000000040000000000000400" +
+      packChecksum +
+      idxChecksum +
+      "03030102" +
+      "0000000000000000000000000000000300000007" +
+      tree +
+      parent +
+      secondParent +
+      blob +
+      external +
+      blob +
+      external
+  );
+  const idx = makeIdxView({
+    packKey: "test/streamed.pack",
+    count: table.count,
+    packSize: 1024,
+    packChecksum: hexToBytes(packChecksum),
+    idxChecksum: hexToBytes(idxChecksum),
+    oids: [blob, blob, commit, tree],
+  });
+  // Proof follows idx order and can differ between two rows of the same OID.
+  const proof = Uint8Array.of(1, 0, 1, 1);
+  const compact = concatChunks([...prepared.chunks(proof)]);
+  const unknown = concatChunks([...prepared.chunks()]);
+  assert.strictEqual(compact.length, prepared.refIndexBytes);
+  assert.strictEqual(compact.length, 68 + 5 * table.count + 4 * 7 + 20 * 3);
+  assert.deepEqual(
+    compact.slice(HEADER_BYTES, HEADER_BYTES + 4),
+    Uint8Array.of(0x83, 3, 0x81, 0x82)
+  );
+  assert.deepEqual(unknown, concatChunks([...prepared.chunks(new Uint8Array(4))]));
+  assert.strictEqual(newRefs.getObjectType(2), "commit");
+  assert.throws(() => prepared.chunks(Uint8Array.of(1)).next(), /proof count/);
+  assert.throws(() => prepared.chunks(Uint8Array.of(0, 0, 2, 0)).next(), /proof byte/);
+
+  for (const bytes of [legacy, compact, unknown]) {
+    const results = [
+      parsePackRefView(idx.packKey, bytes, idx),
+      await parsePackRefStream(idx.packKey, sidecarChunks(bytes, 23), idx, bytes.length),
+    ];
+    for (const parsed of results) {
+      assert.strictEqual(parsed.type, "Ready");
+      if (parsed.type !== "Ready") return;
+      const { view } = parsed;
+      assert.strictEqual(getPackRefCount(view, 0), 0);
+      assert.strictEqual(getPackRefCount(view, 2), 3);
+      assert.strictEqual(getPackRefCount(view, 3), 4);
+      assert.strictEqual(getPackRefCount(view, table.count), 0);
+      assert.deepEqual(getPackRefRefsAt(view, 2), [tree, parent, secondParent]);
+      assert.deepEqual(getPackRefRefsAt(view, 3), [blob, external, blob, external]);
+      assert.strictEqual(getPackRefTypeCode(view, 2), 1);
+      assert.strictEqual(getPackRefObjectType(view, 3), "tree");
+      assert.isUndefined(getPackRefRawRefAt(view, 3, 4));
+      for (let row = 0; row < table.count; row++) {
+        assert.strictEqual(isPackRefVerified(view, row), bytes === compact && proof[row] === 1);
+      }
+      assert.isFalse(isPackRefVerified(view, -1));
+      assert.isFalse(isPackRefVerified(view, table.count));
+    }
+  }
+  legacy[HEADER_BYTES] |= 0x80;
+  assert.deepEqual(parsePackRefView(idx.packKey, legacy, idx), {
+    type: "Invalid",
+    kind: "corrupt",
+    reason: "invalid-type-code",
+  });
+});
+
+test("sidecar streaming retains distinct target IDs across the 16-bit boundary", async () => {
+  const childrenPerTree = 256;
+  const table = allocateEntryTable(257);
+  const builder = new PackRefsBuilder(table.count);
+  for (let index = 0; index < table.count; index++) {
+    const payload = treePayload(
+      Array.from({ length: childrenPerTree }, (_, child) => ({
+        mode: "100644",
+        name: String(child).padStart(3, "0"),
+        oid: oidFromNumber(index * childrenPerTree + child + 1),
+      }))
+    );
+    recordObject({
+      table,
+      builder,
+      index,
+      oid: oidFromNumber(100_000 + index),
+      type: "tree",
+      payload,
+    });
+  }
+  const prepared = builder.prepare({
+    table,
+    objectCount: table.count,
+    packBytes: 500_000,
+    packChecksum: hexToBytes(oid("aa")),
+    idxChecksum: hexToBytes(oid("bb")),
+  });
+  assert.strictEqual(prepared.newRefs.externalCount, 65_792);
+  const firstAfterBoundary = hexToBytes(oidFromNumber(65_537));
+  assert.deepEqual(prepared.newRefs.getRawRefAt(256, 0), firstAfterBoundary);
+  assert.notStrictEqual(
+    prepared.newRefs.getRefIndexAt(256, 0),
+    prepared.newRefs.getRefIndexAt(0, 0)
+  );
+
+  const chunks = [...prepared.chunks()];
+  for (const chunk of chunks) assert.isAtMost(chunk.byteLength, 512 * 1024);
+  const bytes = concatChunks(chunks);
+  assert.strictEqual(bytes.length, 68 + 5 * table.count + 65_792 * (4 + 20));
+  assert.strictEqual(bytes.length, prepared.refIndexBytes);
+  const idx = makeIdxView({
+    packKey: "test/boundary.pack",
+    count: table.count,
+    packSize: 500_000,
+    packChecksum: hexToBytes(oid("aa")),
+    idxChecksum: hexToBytes(oid("bb")),
+    oids: Array.from({ length: table.count }, (_, index) => oidFromNumber(100_000 + index)),
+  });
+  const parsed = await parsePackRefStream(
+    idx.packKey,
+    sidecarChunks(bytes, 4093),
+    idx,
+    bytes.length
+  );
+  assert.strictEqual(parsed.type, "Ready");
+  if (parsed.type !== "Ready") return;
+  assert.deepEqual(getPackRefRawRefAt(parsed.view, 256, 0), firstAfterBoundary);
+  assert.deepEqual(getPackRefRawRefAt(parsed.view, 255, 255), hexToBytes(oidFromNumber(65_536)));
+  assert.deepEqual(getPackRefRawRefAt(parsed.view, 256, 255), hexToBytes(oidFromNumber(65_792)));
+});
+
+test("staged malformed commits and tags cannot borrow a target from a parent or message", () => {
+  const table = allocateEntryTable(2);
+  const builder = new PackRefsBuilder(table.count);
+  const encoder = new TextEncoder();
+  recordObject({
+    table,
+    builder,
+    index: 0,
+    oid: oid("10"),
+    type: "commit",
+    payload: encoder.encode(`parent ${oid("20")}\n\ntree ${oid("30")}\n`),
+  });
+  recordObject({
+    table,
+    builder,
+    index: 1,
+    oid: oid("20"),
+    type: "tag",
+    payload: encoder.encode(`object ${oid("30")}\n\ntype commit\n`),
+  });
+  const prepared = builder.prepare({
+    table,
+    objectCount: table.count,
+    packBytes: 256,
+    packChecksum: hexToBytes(oid("aa")),
+    idxChecksum: hexToBytes(oid("bb")),
+  });
+  assert.strictEqual(prepared.refCount, 0);
+  assert.isUndefined(prepared.newRefs.getRefIndexAt(0, 0));
+  assert.isUndefined(prepared.newRefs.getRawRefAt(1, 0));
 });

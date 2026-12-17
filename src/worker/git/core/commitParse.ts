@@ -37,6 +37,15 @@ export function parseSignature(sig: string): Signature | undefined {
   return { name, email, when, tz };
 }
 
+/** Parse only the graph links. Indexing doesn't need signatures or messages. */
+export function parseCommitLinks(headers: string): Pick<CommitParsed, "tree" | "parents"> {
+  const tree = headers.match(/^tree ([0-9a-fA-F]{40})$/m)?.[1].toLowerCase() ?? "";
+  const parents = Array.from(headers.matchAll(/^parent ([0-9a-fA-F]{40})$/gm), (match) =>
+    match[1].toLowerCase()
+  );
+  return { tree, parents };
+}
+
 /**
  * Parse a commit payload string (without the Git object header).
  *
@@ -52,14 +61,15 @@ export function parseSignature(sig: string): Signature | undefined {
  * - `message`: text after the first blank line (may be empty)
  */
 export function parseCommitText(text: string): CommitParsed {
-  const mTree = text.match(/^tree ([0-9a-f]{40})/m);
-  const tree = mTree ? mTree[1] : "";
-  const parents = [...text.matchAll(/^parent ([0-9a-f]{40})/gm)].map((x) => x[1]);
-  const authorLine = (text.match(/^author (.+)$/m) || [])[1];
-  const committerLine = (text.match(/^committer (.+)$/m) || [])[1];
+  // A message may quote another commit verbatim. Its parents must never
+  // become edges when an already published commit is read back from a pack.
+  const separator = /\r?\n\r?\n/.exec(text);
+  const headers = separator ? text.slice(0, separator.index) : text;
+  const { tree, parents } = parseCommitLinks(headers);
+  const authorLine = headers.match(/^author (.+)$/m)?.[1];
+  const committerLine = headers.match(/^committer (.+)$/m)?.[1];
   const author = authorLine ? parseSignature(authorLine) : undefined;
   const committer = committerLine ? parseSignature(committerLine) : undefined;
-  const msgIdx = text.indexOf("\n\n");
-  const message = msgIdx >= 0 ? text.slice(msgIdx + 2) : "";
+  const message = separator ? text.slice(separator.index + separator[0].length) : "";
   return { tree, parents, author, committer, message };
 }

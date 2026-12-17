@@ -244,6 +244,11 @@ export async function executeReceivePipeline(
       });
       throwIfReceiveAborted(args.signal, args.log, "scan-pack");
 
+      const connectivityStatuses: ReceiveStatus[] = args.commands.map(({ ref }) => ({
+        ref,
+        ok: true,
+      }));
+      const { packBytes } = stagedUpload;
       const resolveResult = await resolveDeltasAndWriteIdx({
         env: args.env,
         packKey: stagedUpload.packKey,
@@ -257,28 +262,26 @@ export async function executeReceivePipeline(
         repoId: args.repoId,
         signal: args.signal,
         onProgress: args.onProgress,
+        async checkConnectivity(newIdxView, newRefs) {
+          args.onProgress?.("Checking received object connectivity\n");
+          const verified = await runPackConnectivityCheck({
+            env: args.env,
+            repoId: args.repoId,
+            newPackKey: packKey,
+            newIdxView,
+            newRefs,
+            newPackSize: packBytes,
+            activeCatalog: args.activeCatalog,
+            commands: args.commands,
+            statuses: connectivityStatuses,
+            log: args.log,
+            cacheCtx: args.cacheCtx,
+            signal: args.signal,
+          });
+          return connectivityStatuses.every((status) => status.ok) ? verified : undefined;
+        },
       });
       throwIfReceiveAborted(args.signal, args.log, "resolve-pack");
-
-      const connectivityStatuses = args.commands.map((command) => ({
-        ref: command.ref,
-        ok: true,
-      }));
-      args.onProgress?.("Checking received object connectivity\n");
-      await runPackConnectivityCheck({
-        env: args.env,
-        repoId: args.repoId,
-        newPackKey: stagedUpload.packKey,
-        newIdxView: resolveResult.idxView,
-        newPackSize: stagedUpload.packBytes,
-        activeCatalog: args.activeCatalog,
-        commands: args.commands,
-        statuses: connectivityStatuses,
-        log: args.log,
-        cacheCtx: args.cacheCtx,
-        signal: args.signal,
-      });
-      throwIfReceiveAborted(args.signal, args.log, "connectivity-check");
 
       if (!connectivityStatuses.every((status) => status.ok)) {
         await cleanupFailedReceive(args, {
@@ -297,12 +300,21 @@ export async function executeReceivePipeline(
         });
       }
 
-      stagedPack = {
-        packKey: stagedUpload.packKey,
-        packBytes: stagedUpload.packBytes,
-        idxBytes: resolveResult.idxBytes,
-        objectCount: resolveResult.objectCount,
-      };
+      if (resolveResult.objectCount === 0) {
+        // A lightweight tag or a new branch can point to existing history.
+        // Git still sends a valid, checksummed empty pack. Once its targets
+        // are checked, publish only the refs and leave the packset unchanged.
+        await deleteStagedPack(stagedUpload);
+        stagedUpload = undefined;
+        args.log.debug("receive:refs-only", { packKey, commands: args.commands.length });
+      } else {
+        stagedPack = {
+          packKey,
+          packBytes,
+          idxBytes: resolveResult.idxBytes,
+          objectCount: resolveResult.objectCount,
+        };
+      }
     } else {
       // Delete-only requests have no pack consumer. Release the request body
       // just as we do when preflight rejects the commands.

@@ -371,6 +371,26 @@ describe("streaming receive-pack", () => {
     });
   });
 
+  it("validates a lightweight tag without publishing a zero-object pack", async () => {
+    const seeded = await seedReceiveRepo("existing-target");
+    const before = await seeded.getStub().getActivePackCatalog();
+    const ref = "refs/tags/existing";
+    const pack = await buildPack([]);
+    const create = (newOid: string) =>
+      postReceivePack(seeded.pushUrl, buildReceiveBody([{ oldOid: zero40(), newOid, ref }], pack));
+    await expectReportStatus(await create("a".repeat(40)), [
+      "unpack ok",
+      `ng ${ref} missing-objects`,
+    ]);
+    await expectReportStatus(await create(seeded.nextCommit.oid), ["unpack ok", `ok ${ref}`]);
+    expect(await seeded.getStub().listRefs()).toContainEqual({
+      name: ref,
+      oid: seeded.nextCommit.oid,
+    });
+    expect(await seeded.getStub().getActivePackCatalog()).toEqual(before);
+    expect(await listReceiveArtifacts(seeded.repoId)).toEqual([]);
+  });
+
   it("deletes the requested branch without uploading another pack", async () => {
     const seeded = await seedReceiveRepo("stream-receive-delete");
     const ref = "refs/heads/feature";

@@ -1,37 +1,79 @@
 /**
- * Pack-first connectivity checker for receive-pack validation.
+ * Prove connectivity from updated tips across the staged and active packs.
+ * Unreferenced objects can be incomplete even in a successfully received
+ * pack. Only a completed walk or a saved proof for this exact row permits
+ * skipping its descendants.
  *
- * Validates that each updated ref's target object is reachable by searching
- * both the newly indexed pack and the existing active pack catalog. Uses the
- * project's pack-first object store (readObject / findObject), and avoids
- * buffering the entire pack in memory.
- *
- * The key trick: we seed the CacheContext memo with the new pack's catalog row
- * and IdxView so the existing object store automatically searches the new pack
- * first — no new R2-reading code is needed.
+ * Return one proof byte per staged idx row for the new reference index.
+ * Existing sidecars are immutable throughout the receive.
  */
 
 import type { CacheContext, RequestMemo } from "@/worker/cache";
-import type { PackCatalogRow } from "@/worker/git/object-store/types";
+import type { GitObjectType } from "@/worker/git/core/objects";
+import type { IdxView, PackCatalogRow } from "@/worker/git/object-store/types";
+import { bytesToHex, hexToBytes, zeroOid } from "@/worker/common/hex";
 import { parseCommitRefs, parseTagTarget } from "@/worker/git/core/object-parse";
-import { readObject, findObject } from "@/worker/git/object-store/store";
+import { objTypeCode } from "@/worker/git/core/objects";
+import { findOidIndex, getOidHexAt, loadIdxView } from "@/worker/git/object-store/idxView";
+import { readObjectBounded } from "@/worker/git/object-store/store";
+import { typeCodeToObjectType } from "@/worker/git/object-store/support";
+import {
+  getPackRefObjectType,
+  getPackRefRawRefAt,
+  isPackRefVerified,
+  loadPackRefView,
+  parseTreeClosureRefs,
+  type PackRefViewLoadResult,
+} from "@/worker/git/pack/refIndex";
+import { isResolveAbortedError } from "./resolve/errors";
 
 import type { ConnectivityCheckOptions } from "./types";
 
 const MAX_TAG_DEPTH = 8;
+const CONNECTED = 1;
+const CHECKING_OR_FAILED = 2;
 
-export async function runPackConnectivityCheck(opts: ConnectivityCheckOptions): Promise<void> {
+type ActivePack = {
+  idx: IdxView;
+  state: Uint8Array;
+  refs?: PackRefViewLoadResult;
+  legacyTypes?: Uint8Array;
+};
+
+type ActiveRow = {
+  pack: ActivePack;
+  index: number;
+  type: GitObjectType;
+  legacyRefs?: string[];
+  stagedTarget?: number;
+};
+
+// Staged edges already carry local idx positions. Keep them numeric through
+// the walk, allocating an active row only when crossing out of the new pack.
+type WalkRow = number | ActiveRow;
+
+function validChild(parent: GitObjectType, offset: number, child: GitObjectType): boolean {
+  if (parent === "commit") return child === (offset === 0 ? "tree" : "commit");
+  // The logical graph excludes gitlinks and records tree children as OIDs.
+  return parent === "tree" && (child === "blob" || child === "tree");
+}
+
+export async function runPackConnectivityCheck(
+  opts: ConnectivityCheckOptions
+): Promise<Uint8Array> {
   const {
     env,
     repoId,
     newPackKey,
     newIdxView,
+    newRefs,
     newPackSize,
     activeCatalog,
     commands,
     statuses,
     log,
     cacheCtx,
+    signal,
   } = opts;
 
   const newRow: PackCatalogRow = {
@@ -60,149 +102,239 @@ export async function runPackConnectivityCheck(opts: ConnectivityCheckOptions): 
     newIdxView
   );
 
-  // Per-run caches to avoid repeated reads.
-  const hasCache = new Map<string, boolean>();
-  const kindCache = new Map<string, FinalKind>();
+  const state = new Uint8Array(newIdxView.count);
+  const activePacks: Array<ActivePack | undefined> = [];
+  // A staged target may occur in thousands of versions of the same tree.
+  // Cache its proven kind, so each use can still check its own edge type.
+  const activeTargetTypes = new Uint8Array(newRefs.externalCount);
 
-  const hasObject = async (oid: string): Promise<boolean> => {
-    const lc = oid.toLowerCase();
-    const cached = hasCache.get(lc);
-    if (cached !== undefined) return cached;
-    const found = !!(await findObject(env, repoId, lc, scopedCacheCtx));
-    hasCache.set(lc, found);
-    return found;
-  };
+  async function readLegacyRow(pack: ActivePack, index: number): Promise<ActiveRow | undefined> {
+    const knownType = typeCodeToObjectType(pack.legacyTypes?.[index] ?? 0);
+    if (knownType && pack.state[index]) return { pack, index, type: knownType };
 
-  const readKind = async (oid: string): Promise<FinalKind> => {
-    const lc = oid.toLowerCase();
-    const cached = kindCache.get(lc);
-    if (cached) return cached;
+    // Pre-sidecar packs need an actual Git read. A blob has no children, so
+    // even a nonempty blob's type-only preview is sufficient. Retain parsed
+    // edges on the DFS stack instead of pinning all inflated legacy objects.
+    const oid = getOidHexAt(pack.idx, index);
+    signal?.throwIfAborted();
+    const object = await readObjectBounded(env, repoId, oid, scopedCacheCtx, 0);
+    scopedCacheCtx.memo?.packedObjects?.clear();
+    signal?.throwIfAborted();
+    if (!object) {
+      log.warn("connectivity:legacy-object-missing", { packKey: pack.idx.packKey, oid });
+      return undefined;
+    }
+    const { type } = object;
+    pack.legacyTypes ??= new Uint8Array(pack.idx.count);
+    pack.legacyTypes[index] = objTypeCode(type);
+    if (object.type === "blob") return { pack, index, type };
+    if (object.type === "tag") {
+      const tag = parseTagTarget(object.payload);
+      return tag ? { pack, index, type, legacyRefs: [tag.targetOid] } : undefined;
+    }
+    if (object.type === "commit") {
+      const { tree, parents } = parseCommitRefs(object.payload);
+      return tree ? { pack, index, type, legacyRefs: [tree, ...parents] } : undefined;
+    }
+    return { pack, index, type, legacyRefs: parseTreeClosureRefs(object.payload) };
+  }
 
-    const obj = await readObject(env, repoId, lc, scopedCacheCtx);
-    if (!obj) {
-      const k: FinalKind = { type: "unknown", oid: lc };
-      kindCache.set(lc, k);
-      return k;
+  // Open each active index on demand. Load its graph only on the first hit,
+  // remembering a legacy miss as well so it costs one probe for the pack.
+  async function findActive(oid: Uint8Array): Promise<ActiveRow | undefined> {
+    for (let slot = 0; slot < activeCatalog.length; slot++) {
+      const { packKey, packBytes } = activeCatalog[slot];
+      if (slot === activePacks.length) {
+        signal?.throwIfAborted();
+        const idx = await loadIdxView(env, packKey, scopedCacheCtx, packBytes);
+        signal?.throwIfAborted();
+        if (idx) log.debug("connectivity:active-index", { packKey, objectCount: idx.count });
+        else log.warn("connectivity:missing-active-index", { packKey });
+        activePacks.push(idx ? { idx, state: new Uint8Array(idx.count) } : undefined);
+      }
+      const pack = activePacks[slot];
+      if (!pack) continue;
+      const index = findOidIndex(pack.idx, oid);
+      if (index < 0) continue;
+      if (!pack.refs) {
+        pack.refs = await loadPackRefView(env, packKey, pack.idx, scopedCacheCtx, signal);
+        signal?.throwIfAborted();
+        if (pack.refs.type === "Invalid") {
+          log.warn("connectivity:invalid-ref-index", { packKey, reason: pack.refs.reason });
+        } else if (pack.refs.type === "Missing") {
+          log.debug("connectivity:legacy-pack", { packKey });
+        } else {
+          log.debug("connectivity:active-graph", { packKey });
+        }
+      }
+      if (pack.refs.type === "Invalid") return undefined;
+      if (pack.refs.type === "Missing") return readLegacyRow(pack, index);
+      const { view } = pack.refs;
+      const type = getPackRefObjectType(view, index);
+      if (!type) return undefined;
+      if (isPackRefVerified(view, index)) pack.state[index] = CONNECTED;
+      return { pack, index, type };
     }
+    return undefined;
+  }
 
-    if (obj.type === "commit") {
-      const refs = parseCommitRefs(obj.payload);
-      const k: FinalKind = {
-        type: "commit",
-        oid: lc,
-        tree: refs.tree || "",
-        parents: refs.parents,
-      };
-      kindCache.set(lc, k);
-      return k;
+  function objectType(row: WalkRow): GitObjectType | undefined {
+    return typeof row === "number" ? newRefs.getObjectType(row) : row.type;
+  }
+
+  function rawRefAt(row: WalkRow, offset: number): Uint8Array | undefined {
+    if (typeof row === "number") return newRefs.getRawRefAt(row, offset);
+    if (row.pack.refs?.type === "Ready") {
+      return getPackRefRawRefAt(row.pack.refs.view, row.index, offset);
     }
-    if (obj.type === "tree") {
-      const k: FinalKind = { type: "tree", oid: lc };
-      kindCache.set(lc, k);
-      return k;
-    }
-    if (obj.type === "blob") {
-      const k: FinalKind = { type: "blob", oid: lc };
-      kindCache.set(lc, k);
-      return k;
-    }
-    if (obj.type === "tag") {
-      const tag = parseTagTarget(obj.payload);
-      if (tag) {
-        const k: FinalKind = {
-          type: "tag",
-          oid: lc,
-          targetOid: tag.targetOid,
-          targetType: tag.targetType,
-        };
-        kindCache.set(lc, k);
-        return k;
+    const oid = row.legacyRefs?.[offset];
+    return oid ? hexToBytes(oid) : undefined;
+  }
+
+  function rowState(row: WalkRow): number {
+    return typeof row === "number" ? state[row] : row.pack.state[row.index];
+  }
+
+  function mark(row: WalkRow, value: number): void {
+    if (typeof row === "number") {
+      state[row] = value;
+    } else {
+      row.pack.state[row.index] = value;
+      if (value === CONNECTED && row.stagedTarget !== undefined) {
+        activeTargetTypes[row.stagedTarget] = objTypeCode(row.type);
       }
     }
+  }
 
-    const k: FinalKind = { type: "unknown", oid: lc };
-    kindCache.set(lc, k);
-    return k;
-  };
+  // Depth can span several packs. Grow the DFS stacks with the path and
+  // share completed rows across commands. A failed path stays failed, while
+  // siblings which already finished are still valid for a different ref.
+  async function checkGraph(root: WalkRow, ref: string): Promise<boolean> {
+    if (rowState(root)) return rowState(root) === CONNECTED;
+    const stack: WalkRow[] = [root];
+    const nextEdge = [0];
+    mark(root, CHECKING_OR_FAILED);
+    while (stack.length > 0) {
+      const top = stack.length - 1;
+      const row = stack[top];
+      const type = objectType(row);
+      const offset = nextEdge[top]++;
+      let child: WalkRow | undefined;
+      let raw: Uint8Array | undefined;
+      if (typeof row === "number") {
+        const local = newRefs.getRefIndexAt(row, offset);
+        if (local !== undefined && local < 0) {
+          // External edges use the negative encoding of an interned target.
+          const target = -1 - local;
+          const known = typeCodeToObjectType(activeTargetTypes[target]);
+          if (known) {
+            if (type && validChild(type, offset, known)) continue;
+            log.warn("connectivity:invalid-child", { ref, type, offset, childType: known });
+            return false;
+          }
+          raw = newRefs.getRawRefAt(row, offset);
+          if (!raw) return false;
+          child = await findActive(raw);
+          if (child) child.stagedTarget = target;
+        } else {
+          child = local;
+        }
+      } else {
+        raw = rawRefAt(row, offset);
+        if (raw) {
+          // An earlier incomplete object can become valid when this push
+          // supplies the missing descendant. Always consult the staged idx.
+          const staged = findOidIndex(newIdxView, raw);
+          child = staged >= 0 ? staged : await findActive(raw);
+        }
+      }
 
-  const unwrapTag = async (
-    initialTag: Extract<FinalKind, { type: "tag" }>,
-    maxDepth = MAX_TAG_DEPTH
-  ): Promise<FinalKind> => {
-    // The limit is "8 tag hops", not "8 readKind() calls". The caller already
-    // proved that `newOid` is a tag, so start from that tag and count only the
-    // edges we actually follow through a tag chain.
-    let currentTag = initialTag;
-    let tagHops = 1;
-    while (tagHops <= maxDepth) {
-      const next = await readKind(currentTag.targetOid);
-      if (next.type !== "tag") return next;
-      currentTag = next;
-      tagHops++;
+      if (child === undefined) {
+        if (raw) {
+          log.warn("connectivity:missing-child", { ref, child: bytesToHex(raw), offset });
+          return false;
+        }
+        // Slot zero of a commit must be its tree. Blobs and empty trees
+        // have no edges. Only command targets can be annotated tags.
+        if (!type || type === "tag" || (type === "commit" && offset === 0)) {
+          log.warn("connectivity:invalid-object", { ref, type });
+          return false;
+        }
+        mark(row, CONNECTED);
+        stack.pop();
+        nextEdge.pop();
+        continue;
+      }
+
+      const childType = objectType(child);
+      if (!type || !childType || !validChild(type, offset, childType)) {
+        log.warn("connectivity:invalid-child", { ref, type, offset, childType });
+        return false;
+      }
+      if (rowState(child) === CONNECTED) {
+        if (typeof child !== "number" && child.stagedTarget !== undefined) {
+          activeTargetTypes[child.stagedTarget] = objTypeCode(childType);
+        }
+        continue;
+      }
+      if (rowState(child) === CHECKING_OR_FAILED) return false;
+      mark(child, CHECKING_OR_FAILED);
+      stack.push(child);
+      nextEdge.push(0);
     }
-    return { type: "unknown", oid: currentTag.oid };
-  };
+    return true;
+  }
+
+  async function checkTarget(oid: string, ref: string): Promise<boolean> {
+    // Even a proven tag has to be peeled. The eight-hop cap applies to the
+    // entire chain across pack boundaries, independently for each command.
+    const stagedTags: number[] = [];
+    let raw = hexToBytes(oid);
+    for (let hops = 0; hops <= MAX_TAG_DEPTH; hops++) {
+      const index = findOidIndex(newIdxView, raw);
+      const row = index >= 0 ? index : await findActive(raw);
+      if (row === undefined) return false;
+      if (objectType(row) !== "tag") {
+        if (!(await checkGraph(row, ref))) return false;
+        for (const tag of stagedTags) state[tag] = CONNECTED;
+        return true;
+      }
+      if (typeof row === "number") stagedTags.push(row);
+      const target = rawRefAt(row, 0);
+      if (!target) return false;
+      raw = target;
+    }
+    log.warn("connectivity:tag-depth-exceeded", { ref, oid });
+    return false;
+  }
 
   try {
-    // ---- Validate each non-delete command ----
     for (let i = 0; i < commands.length; i++) {
-      const cmd = commands[i];
-      const st = statuses[i];
-      if (!st?.ok) continue;
-      if (/^0{40}$/i.test(cmd.newOid)) continue; // delete — skip
+      signal?.throwIfAborted();
+      const { ref, newOid } = commands[i];
+      if (!statuses[i]?.ok || newOid === zeroOid()) continue;
 
       try {
-        const newOidLc = cmd.newOid.toLowerCase();
-        const initialKind = await readKind(newOidLc);
-        const kind = initialKind.type === "tag" ? await unwrapTag(initialKind) : initialKind;
-
-        switch (kind.type) {
-          case "commit": {
-            // Require root tree exists.
-            if (!kind.tree || !(await hasObject(kind.tree))) {
-              log.warn("connectivity:missing-tree", { ref: cmd.ref, tree: kind.tree });
-              statuses[i] = { ref: cmd.ref, ok: false, msg: "missing-objects" };
-              break;
-            }
-            // Require all parents exist.
-            for (const p of kind.parents) {
-              if (!(await hasObject(p))) {
-                log.warn("connectivity:missing-parent", { ref: cmd.ref, parent: p });
-                statuses[i] = { ref: cmd.ref, ok: false, msg: "missing-objects" };
-                break;
-              }
-            }
-            break;
-          }
-          case "tree":
-          case "blob":
-            // Already found by readObject — accept.
-            break;
-          case "unknown":
-            log.warn("connectivity:unknown-type-or-missing", { ref: cmd.ref, oid: newOidLc });
-            statuses[i] = { ref: cmd.ref, ok: false, msg: "missing-objects" };
-            break;
-        }
+        if (await checkTarget(newOid, ref)) continue;
+        log.warn("connectivity:disconnected", { ref, oid: newOid });
       } catch (e) {
-        log.warn("connectivity:check-error", { ref: cmd.ref, error: String(e) });
-        statuses[i] = { ref: cmd.ref, ok: false, msg: "missing-objects" };
+        // Disconnects cancel the whole receive. Do not translate them into a
+        // missing-object result and continue loading the remaining indexes.
+        signal?.throwIfAborted();
+        if (isResolveAbortedError(e) || (e instanceof Error && e.name === "AbortError")) throw e;
+        log.warn("connectivity:check-error", { ref, error: String(e) });
       }
+      statuses[i] = { ref, ok: false, msg: "missing-objects" };
     }
   } finally {
     syncScopedSubrequestBudget(cacheCtx, scopedCacheCtx);
   }
+  // An unfinished or rejected path must never be published as a proof.
+  for (let index = 0; index < state.length; index++) {
+    if (state[index] !== CONNECTED) state[index] = 0;
+  }
+  return state;
 }
-
-// ---------------------------------------------------------------------------
-// Internal types
-// ---------------------------------------------------------------------------
-
-type FinalKind =
-  | { type: "commit"; oid: string; tree: string; parents: string[] }
-  | { type: "tree"; oid: string }
-  | { type: "blob"; oid: string }
-  | { type: "tag"; oid: string; targetOid: string; targetType: string }
-  | { type: "unknown"; oid: string };
 
 // ---------------------------------------------------------------------------
 // Helpers

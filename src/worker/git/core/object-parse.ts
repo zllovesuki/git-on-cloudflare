@@ -3,7 +3,7 @@
  */
 
 import { parseGitObject, type GitObjectType } from "./objects";
-import { parseCommitText } from "./commitParse";
+import { parseCommitLinks } from "./commitParse";
 import { createInflateStream, bytesToHex, createBlobFromBytes } from "@/worker/common";
 
 const td = new TextDecoder();
@@ -25,13 +25,44 @@ export async function inflateAndParseHeader(
   }
 }
 
+// A commit message or tag signature may be much larger than its headers,
+// and may itself quote another object. Stop at the first empty line.
+function decodeHeaders(payload: Uint8Array): string {
+  let start = 0;
+  while (start < payload.length) {
+    const end = payload.indexOf(0x0a, start);
+    if (end < 0) break;
+    if (end === start || (end === start + 1 && payload[start] === 0x0d)) {
+      return td.decode(payload.subarray(0, start));
+    }
+    start = end + 1;
+  }
+  return td.decode(payload);
+}
+
+export function parseCommitRefs(payload: Uint8Array) {
+  return parseCommitLinks(decodeHeaders(payload));
+}
+
 /**
- * Parse commit payload to extract referenced OIDs: tree and parents.
+ * Parse annotated tag payload to extract its target OID and type.
  */
-export function parseCommitRefs(payload: Uint8Array): { tree?: string; parents: string[] } {
-  const text = td.decode(payload);
-  const { tree, parents } = parseCommitText(text);
-  return { tree, parents };
+export function parseTagTarget(
+  payload: Uint8Array
+): { targetOid: string; targetType: GitObjectType } | null {
+  const headers = decodeHeaders(payload);
+  const targetOid = headers.match(/^object ([0-9a-fA-F]{40})$/m)?.[1].toLowerCase();
+  const targetType = headers.match(/^type (.+)$/m)?.[1];
+  if (!targetOid) return null;
+  switch (targetType) {
+    case "commit":
+    case "tree":
+    case "blob":
+    case "tag":
+      return { targetOid, targetType };
+    default:
+      return null;
+  }
 }
 
 /**
@@ -53,17 +84,4 @@ export function parseTreeChildOids(payload: Uint8Array): string[] {
     i = nul + 21;
   }
   return out;
-}
-
-/**
- * Parse annotated tag payload to extract its target OID and type.
- */
-export function parseTagTarget(
-  payload: Uint8Array
-): { targetOid: string; targetType: GitObjectType } | null {
-  const text = td.decode(payload);
-  const mObj = text.match(/^object\s+([0-9a-f]{40})/m);
-  const mType = text.match(/^type\s+(commit|tree|blob|tag)/m);
-  if (!mObj || !mType) return null;
-  return { targetOid: mObj[1].toLowerCase(), targetType: mType[1] as GitObjectType };
 }

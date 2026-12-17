@@ -11,7 +11,7 @@ import type { Logger } from "@/worker/common/logger";
 import type { IdxView, PackCatalogRow } from "@/worker/git/object-store/types";
 import type { Limiter } from "@/worker/git/operations/limits";
 import type { ReceiveCommand, ReceiveStatus } from "@/worker/git/operations/validation";
-import type { PackRefsBuilder } from "@/worker/git/pack/refIndex";
+import type { PackRefsBuilder, StagedPackRefs } from "@/worker/git/pack/refIndex";
 import type { ExternalBaseCache } from "./resolve/externalBase";
 
 // ---------------------------------------------------------------------------
@@ -130,6 +130,8 @@ export interface ResolveResult {
   idxBytes: number;
   refIndexBytes: number;
   idxView: IdxView;
+  /** In-memory logical edges in idx order, scoped to the staged pack. */
+  newRefs: StagedPackRefs;
 }
 
 // ---------------------------------------------------------------------------
@@ -169,6 +171,12 @@ export interface ResolveOptions extends IndexerOptions {
   writeIdx?: boolean;
   /** Existing idx view required when `writeIdx` is false. */
   existingIdxView?: IdxView;
+  /**
+   * Receive validates the staged graph before the single .refs upload. The
+   * result is indexed in .idx order. A rejected receive returns undefined
+   * and discards its staged artifacts. Other writers assert no connectivity.
+   */
+  checkConnectivity?: (idx: IdxView, refs: StagedPackRefs) => Promise<Uint8Array | undefined>;
 }
 
 export interface ConnectivityCheckOptions {
@@ -179,6 +187,8 @@ export interface ConnectivityCheckOptions {
   newPackKey: string;
   /** Pre-built IdxView for the new pack (avoids an extra R2 read). */
   newIdxView: IdxView;
+  /** Matches newIdxView, including the ordering of any duplicate OIDs. */
+  newRefs: StagedPackRefs;
   /** Byte size of the new .pack in R2. */
   newPackSize: number;
   /** Active pack catalog snapshot (existing packs). */

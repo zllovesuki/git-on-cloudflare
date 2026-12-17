@@ -11,8 +11,7 @@ import {
   resolveDeltasAndWriteIdx,
 } from "@/worker/git/pack/indexer";
 import { computeOid } from "@/worker/git/core/objects";
-
-type ConnectivityStatus = { ref: string; ok: boolean; msg?: string };
+import type { ReceiveStatus } from "@/worker/git/operations/validation";
 
 describe("runPackConnectivityCheck annotated tags", () => {
   it("unwraps annotated tags and validates the final target", async () => {
@@ -54,14 +53,15 @@ describe("runPackConnectivityCheck annotated tags", () => {
       repoId,
     });
 
-    const statuses: ConnectivityStatus[] = [{ ref: "refs/tags/v1.0", ok: true }];
+    const statuses: ReceiveStatus[] = [{ ref: "refs/tags/v1.0", ok: true }];
     const cacheCtx = createTestCacheContext("http://localhost/test");
 
-    await runPackConnectivityCheck({
+    const verified = await runPackConnectivityCheck({
       env,
       repoId,
       newPackKey: packKey,
       newIdxView: resolveResult.idxView,
+      newRefs: resolveResult.newRefs,
       newPackSize: head!.size,
       activeCatalog: [],
       commands: [{ oldOid: "0".repeat(40), newOid: tagOid, ref: "refs/tags/v1.0" }],
@@ -71,6 +71,7 @@ describe("runPackConnectivityCheck annotated tags", () => {
     });
 
     expect(statuses[0].ok).toBe(true);
+    expect(verified).toEqual(Uint8Array.of(1, 1, 1));
   });
 
   it("accepts annotated tag chains up to the hard limit", async () => {
@@ -118,7 +119,7 @@ describe("runPackConnectivityCheck annotated tags", () => {
       repoId,
     });
 
-    const statuses: ConnectivityStatus[] = [{ ref: "refs/tags/limit", ok: true }];
+    const statuses: ReceiveStatus[] = [{ ref: "refs/tags/limit", ok: true }];
     const cacheCtx = createTestCacheContext("http://localhost/test");
 
     await runPackConnectivityCheck({
@@ -126,6 +127,7 @@ describe("runPackConnectivityCheck annotated tags", () => {
       repoId,
       newPackKey: packKey,
       newIdxView: resolveResult.idxView,
+      newRefs: resolveResult.newRefs,
       newPackSize: head!.size,
       activeCatalog: [],
       commands: [{ oldOid: "0".repeat(40), newOid: targetOid, ref: "refs/tags/limit" }],
@@ -182,14 +184,15 @@ describe("runPackConnectivityCheck annotated tags", () => {
       repoId,
     });
 
-    const statuses: ConnectivityStatus[] = [{ ref: "refs/tags/deep", ok: true }];
+    const statuses: ReceiveStatus[] = [{ ref: "refs/tags/deep", ok: true }];
     const cacheCtx = createTestCacheContext("http://localhost/test");
 
-    await runPackConnectivityCheck({
+    const verified = await runPackConnectivityCheck({
       env,
       repoId,
       newPackKey: packKey,
       newIdxView: resolveResult.idxView,
+      newRefs: resolveResult.newRefs,
       newPackSize: head!.size,
       activeCatalog: [],
       commands: [{ oldOid: "0".repeat(40), newOid: targetOid, ref: "refs/tags/deep" }],
@@ -200,5 +203,6 @@ describe("runPackConnectivityCheck annotated tags", () => {
 
     expect(statuses[0].ok).toBe(false);
     expect(statuses[0].msg).toBe("missing-objects");
+    expect(verified).toEqual(new Uint8Array(resolveResult.objectCount));
   });
 });

@@ -24,11 +24,12 @@ import { findOidRunInIdx } from "@/worker/git/object-store/candidates";
 import { parseIdxView } from "@/worker/git/object-store/idxView";
 import type { IdxView } from "@/worker/git/object-store/types";
 import { ensureMemo, typeCodeToObjectType } from "@/worker/git/object-store/support";
+import type { PreparedPackRefIndex } from "@/worker/git/pack/refIndex";
 import { packIndexKey, packRefsKey } from "@/worker/keys";
 
 import { searchOffsetIndex, getRefBaseOidAt } from "../types";
 import type { PackEntryTable, ResolveOptions, ResolveResult } from "../types";
-import { writeIdxV2 } from "../writeIdx";
+import { buildOidSortedEntryIndices, writeIdxV2 } from "../writeIdx";
 
 import { drainReadyDeferredQueue } from "./deferred";
 import {
@@ -658,18 +659,47 @@ async function putPackIdx(opts: ResolveOptions, idxBuf: Uint8Array): Promise<voi
   });
 }
 
-async function putPackRefs(opts: ResolveOptions, refsBuf: Uint8Array): Promise<void> {
+async function putPackRefs(
+  opts: ResolveOptions,
+  refs: PreparedPackRefIndex,
+  verified?: Uint8Array
+): Promise<void> {
   const refsKey = packRefsKey(opts.packKey);
   throwIfAborted(opts.signal, opts.log, "resolve:put-pack-refs");
   opts.log.info("ref-index:write-start", {
     packKey: opts.packKey,
     refsKey,
-    bytes: refsBuf.byteLength,
+    bytes: refs.refIndexBytes,
+    refCount: refs.refCount,
   });
   opts.countSubrequest();
   try {
     await opts.limiter.run("r2:put-pack-refs", async () => {
-      await opts.env.REPO_BUCKET.put(refsKey, refsBuf);
+      // R2 requires a known length. Keep the one put under the limiter and
+      // let its reader apply backpressure before expanding another chunk.
+      const stream = new FixedLengthStream(refs.refIndexBytes);
+      const writer = stream.writable.getWriter();
+      const upload = opts.env.REPO_BUCKET.put(refsKey, stream.readable);
+      const write = (async () => {
+        for (const chunk of refs.chunks(verified)) {
+          throwIfAborted(opts.signal, opts.log, "resolve:put-pack-refs");
+          await writer.write(chunk);
+        }
+        await writer.close();
+      })();
+      try {
+        await Promise.all([upload, write]);
+      } catch (error) {
+        // A rejected put can strand a blocked writer. A failed writer must
+        // also terminate the upload before staged-artifact cleanup can run.
+        await Promise.allSettled([
+          stream.readable.cancel(error),
+          writer.abort(error),
+          upload,
+          write,
+        ]);
+        throw error;
+      }
     });
   } catch (error) {
     opts.log.error("ref-index:write-error", {
@@ -682,7 +712,7 @@ async function putPackRefs(opts: ResolveOptions, refsBuf: Uint8Array): Promise<v
   opts.log.info("ref-index:write-complete", {
     packKey: opts.packKey,
     refsKey,
-    bytes: refsBuf.byteLength,
+    bytes: refs.refIndexBytes,
   });
 }
 
@@ -698,12 +728,14 @@ async function writeAndParseIdx(
   opts.onProgress?.("Writing pack index\n");
   let idxBytes = 0;
   let idxView = opts.existingIdxView;
+  const sortedIndices = buildOidSortedEntryIndices(table, objectCount);
+  const refsOnlyReceive = opts.checkConnectivity && objectCount === 0;
 
   if (opts.writeIdx !== false) {
-    const idxBuf = await writeIdxV2(table, objectCount, packChecksum);
+    const idxBuf = await writeIdxV2(table, objectCount, packChecksum, sortedIndices);
     idxBytes = idxBuf.byteLength;
     throwIfAborted(opts.signal, opts.log, "resolve:write-idx");
-    await putPackIdx(opts, idxBuf);
+    if (!refsOnlyReceive) await putPackIdx(opts, idxBuf);
     idxView = parseIdxView(packKey, idxBuf, packSize);
     if (!idxView) throw new Error("resolve: failed to parse generated idx");
   }
@@ -713,26 +745,42 @@ async function writeAndParseIdx(
   }
   validateExistingIdxView(idxView, objectCount, packSize, packChecksum);
 
-  opts.onProgress?.("Writing pack reference index\n");
   const refsBuilder = opts.scanResult.refsBuilder;
   if (!refsBuilder) {
     throw new Error("resolve: pack reference builder is required to write .refs");
   }
 
-  const refsResult = refsBuilder.build({
+  const refsResult = refsBuilder.prepare({
     table,
     objectCount,
+    sortedIndices,
     packBytes: packSize,
     packChecksum: idxView.packChecksum,
     idxChecksum: idxView.idxChecksum,
   });
+  // Validate outside the upload's limiter slot. Checking older objects can
+  // itself need R2. No proof is inferred from indexing or compaction alone.
+  const verified = await opts.checkConnectivity?.(idxView, refsResult.newRefs);
   throwIfAborted(opts.signal, opts.log, "resolve:write-pack-refs");
-  await putPackRefs(opts, refsResult.bytes);
+  let refIndexBytes = 0;
+  if (refsOnlyReceive || (opts.checkConnectivity && !verified)) {
+    opts.log.debug("resolve:skip-staged-refs", { packKey, objectCount, rejected: !verified });
+  } else {
+    opts.onProgress?.("Writing pack reference index\n");
+    await putPackRefs(opts, refsResult, verified);
+    refIndexBytes = refsResult.refIndexBytes;
+  }
 
   opts.log.info("resolve:done", {
     objectCount,
     idxBytes,
-    refIndexBytes: refsResult.refIndexBytes,
+    refIndexBytes,
   });
-  return { objectCount, idxBytes, refIndexBytes: refsResult.refIndexBytes, idxView };
+  return {
+    objectCount,
+    idxBytes,
+    refIndexBytes,
+    idxView,
+    newRefs: refsResult.newRefs,
+  };
 }

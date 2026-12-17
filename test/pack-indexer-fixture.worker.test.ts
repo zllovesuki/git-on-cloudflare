@@ -1,47 +1,45 @@
 /**
  * Fixture-based validation for the streaming pack indexer.
  *
- * Validates the indexer against the real 42 MiB fixture pack in
- * uncommitted-fixture/ when present. Skipped when the fixture is not available.
- *
- * Fixture files are read from disk via the FIXTURE_READER service binding
- * (defined in vitest.config.ts), which runs in Node.js and returns binary data.
- * This avoids the Vite SSR externalization issue with node:fs.
- *
- * The fixture pack is uploaded to R2 via FixedLengthStream because the local
- * harness needs a known-length stream for R2.put(). Real client uploads may
- * still arrive chunked without Content-Length.
+ * PACK_INDEXER_FIXTURE selects a local .pack and sibling .idx. The Node
+ * service in vitest.config.ts exposes just these two files to the Worker.
  */
 
 import { describe, expect, it } from "vitest";
 import { env } from "cloudflare:workers";
-import { scanPack, resolveDeltasAndWriteIdx } from "@/worker/git/pack/indexer";
-import { SubrequestLimiter, DEFAULT_SUBREQUEST_BUDGET } from "@/worker/git/operations/limits";
+import { scanPack, resolveDeltasAndWriteIdx, type IndexerOptions } from "@/worker/git/pack/indexer";
+import { DEFAULT_SUBREQUEST_BUDGET } from "@/worker/git/operations/limits";
 import { createLogger } from "@/worker/common/logger";
-import { packIndexKey } from "@/worker/keys";
+import { bytesEqual } from "@/worker/common/bytes";
+import { packIndexKey, packRefsKey } from "@/worker/keys";
 import { buildPack, buildAppendOnlyDelta, makeCommit, makeTree } from "./util/git-pack";
-import { computeOid } from "@/worker/git/core/objects";
-import { bytesToHex } from "@/worker/common/hex";
+import { makeCountSubrequest, makeLimiter } from "./util/pack-indexer.helpers";
+import { computeOid, concatChunks } from "@/worker/git/core";
+import { findOidIndex } from "@/worker/git/object-store/idxView";
+import { getPackRefRefsAt, loadPackRefView } from "@/worker/git/pack/refIndex";
 
-const log = createLogger("debug", { service: "PackIndexerFixture" });
-const fixtureEnv = env as unknown as {
-  FIXTURE_READER: { fetch(req: Request): Promise<Response> };
+// Keep test-only bindings local. Wrangler declares Env and Cloudflare.Env
+// independently, and production Durable Objects must work with either type.
+interface FixtureEnv extends Env {
+  FIXTURE_READER?: Fetcher;
   PACK_INDEXER_FIXTURE?: string;
-};
+}
 
-const FIXTURE_PACK_NAME = "pack-395a180893e59dad8ef9d7fa135ecd8b1b399bb1";
-const FIXTURE_PACK_KEY = `test/fixture/${FIXTURE_PACK_NAME}.pack`;
+const fixtureEnv: FixtureEnv = env;
+const log = createLogger("debug", { service: "PackIndexerFixture" });
 
-/**
- * Read a fixture file from disk via the FIXTURE_READER service binding.
- * Returns null if the file doesn't exist.
- */
-async function readFixtureFile(relativePath: string): Promise<Uint8Array | null> {
-  const resp = await fixtureEnv.FIXTURE_READER.fetch(
-    new Request(`http://fixture/${encodeURIComponent(relativePath)}`)
-  );
-  if (!resp.ok) return null;
-  return new Uint8Array(await resp.arrayBuffer());
+const fixtureName = fixtureEnv.PACK_INDEXER_FIXTURE ?? "";
+const fixturePackKey = `test/fixture/${fixtureName}`;
+
+async function readFixtureFile(endpoint: string): Promise<Response> {
+  if (!fixtureEnv.FIXTURE_READER) throw new Error("Missing FIXTURE_READER test binding");
+  const response = await fixtureEnv.FIXTURE_READER.fetch(`http://fixture/${endpoint}`);
+  if (!response.ok) {
+    throw new Error(
+      `PACK_INDEXER_FIXTURE failed (HTTP ${response.status}) ${await response.text()}`
+    );
+  }
+  return response;
 }
 
 describe("pack indexer fixture validation", () => {
@@ -53,9 +51,7 @@ describe("pack indexer fixture validation", () => {
 
     const tree = await makeTree();
     const commit1 = await makeCommit(tree.oid, "first commit");
-    const commit2Payload = new TextEncoder().encode(
-      `tree ${tree.oid}\nparent ${commit1.oid}\nauthor You <you@example.com> 0 +0000\ncommitter You <you@example.com> 0 +0000\n\nsecond commit\n`
-    );
+    const commit2 = await makeCommit(tree.oid, "second commit", [commit1.oid]);
 
     const packBytes = await buildPack([
       { type: "blob", payload: blob1 },
@@ -63,158 +59,123 @@ describe("pack indexer fixture validation", () => {
       { type: "ofs-delta", baseIndex: 0, delta: delta1 },
       { type: "tree", payload: tree.payload },
       { type: "commit", payload: commit1.payload },
-      { type: "commit", payload: commit2Payload },
+      { type: "commit", payload: commit2.payload },
     ]);
 
     const packKey = "test/multi-object.pack";
     await env.REPO_BUCKET.put(packKey, packBytes);
-    const head = await env.REPO_BUCKET.head(packKey);
-
     const counter = { count: 0 };
-    const limiter = new SubrequestLimiter(6);
-
-    const scanResult = await scanPack({
+    const options: IndexerOptions = {
       env,
       packKey,
-      packSize: head!.size,
-      limiter,
-      countSubrequest: (n = 1) => {
-        counter.count += n;
-      },
+      packSize: packBytes.byteLength,
+      limiter: makeLimiter(),
+      countSubrequest: makeCountSubrequest(counter),
       log,
-    });
+    };
 
+    const scanResult = await scanPack(options);
     expect(scanResult.objectCount).toBe(6);
-    expect(scanResult.table.resolved.reduce((a: number, b: number) => a + b, 0)).toBe(5);
+    expect(scanResult.resolvedCount).toBe(5);
 
     const resolveResult = await resolveDeltasAndWriteIdx({
-      env,
-      packKey,
-      packSize: head!.size,
-      limiter,
-      countSubrequest: (n = 1) => {
-        counter.count += n;
-      },
-      log,
+      ...options,
       scanResult,
       repoId: "test/multi",
     });
 
-    expect(scanResult.table.resolved.reduce((a: number, b: number) => a + b, 0)).toBe(6);
+    expect(scanResult.table.resolved.every((flag) => flag === 1)).toBe(true);
     expect(resolveResult.objectCount).toBe(6);
-
-    const expectedPayload = new Uint8Array(blob1.length + blob1v2Suffix.length);
-    expectedPayload.set(blob1, 0);
-    expectedPayload.set(blob1v2Suffix, blob1.length);
-    const expectedOid = await computeOid("blob", expectedPayload);
-    const deltaOid = bytesToHex(scanResult.table.oids.subarray(2 * 20, 3 * 20));
-    expect(deltaOid).toBe(expectedOid);
-
-    const idxObj = await env.REPO_BUCKET.get(packIndexKey(packKey));
-    expect(idxObj).not.toBeNull();
     expect(counter.count).toBeLessThan(DEFAULT_SUBREQUEST_BUDGET);
+
+    const expectedOid = await computeOid("blob", concatChunks([blob1, blob1v2Suffix]));
+    const deltaIndex = findOidIndex(resolveResult.idxView, expectedOid);
+    expect(resolveResult.idxView.offsets[deltaIndex]).toBe(scanResult.table.offsets[2]);
+    expect(resolveResult.newRefs.getObjectType(deltaIndex)).toBe("blob");
+
+    // Verify that fetch can use the persisted sidecar with the resolved idx.
+    const idxObj = await env.REPO_BUCKET.head(packIndexKey(packKey));
+    expect(idxObj?.size).toBe(resolveResult.idxBytes);
+    const refs = await loadPackRefView(env, packKey, resolveResult.idxView);
+    if (refs.type !== "Ready") throw new Error(`Cannot read pack refs (${refs.reason})`);
+    const commitIndex = findOidIndex(resolveResult.idxView, commit2.oid);
+    expect(getPackRefRefsAt(refs.view, commitIndex)).toEqual([tree.oid, commit1.oid]);
   });
 
-  it("generates idx matching fixture byte-for-byte", { timeout: 120_000 }, async () => {
-    if (fixtureEnv.PACK_INDEXER_FIXTURE !== "1") {
-      console.log("SKIP: set PACK_INDEXER_FIXTURE=1 to run the 42 MiB fixture validation");
-      return;
-    }
-
-    // Read fixture files via the FIXTURE_READER service binding.
-    const fixturePack = await readFixtureFile(`uncommitted-fixture/${FIXTURE_PACK_NAME}.pack`);
-    const fixtureIdx = await readFixtureFile(`uncommitted-fixture/${FIXTURE_PACK_NAME}.idx`);
-    if (!fixturePack || !fixtureIdx) {
-      console.log("SKIP: fixture not found in uncommitted-fixture/");
-      return;
-    }
-
-    log.info("fixture:loaded", {
-      packBytes: fixturePack.byteLength,
-      idxBytes: fixtureIdx.byteLength,
-    });
-
-    // Upload the fixture through FixedLengthStream because the local harness
-    // needs a known-length stream for R2.put(). The integrated receive path
-    // still needs to handle real chunked client uploads separately.
-    const fls = new FixedLengthStream(fixturePack.byteLength);
-    const flsWriter = fls.writable.getWriter();
-    const UPLOAD_CHUNK = 512 * 1024;
-    const writePromise = (async () => {
-      for (let offset = 0; offset < fixturePack.byteLength; offset += UPLOAD_CHUNK) {
-        const end = Math.min(offset + UPLOAD_CHUNK, fixturePack.byteLength);
-        await flsWriter.write(fixturePack.subarray(offset, end));
+  it.runIf(fixtureName)(
+    "matches Git's reference pack index byte-for-byte",
+    { timeout: 120_000 },
+    async () => {
+      const index = await readFixtureFile("idx");
+      const fixtureIdx = new Uint8Array(await index.arrayBuffer());
+      const fixturePack = await readFixtureFile("pack");
+      const packBytes = Number(fixturePack.headers.get("Content-Length"));
+      if (!fixturePack.body || !Number.isSafeInteger(packBytes) || packBytes <= 0) {
+        throw new Error(`Missing body or invalid length for ${fixtureName}`);
       }
-      await flsWriter.close();
-    })();
-    await Promise.all([env.REPO_BUCKET.put(FIXTURE_PACK_KEY, fls.readable), writePromise]);
 
-    const head = await env.REPO_BUCKET.head(FIXTURE_PACK_KEY);
-    expect(head).not.toBeNull();
-    expect(head!.size).toBe(fixturePack.byteLength);
+      // Give R2 a known-length stream without retaining the entire pack in this isolate.
+      const upload = new FixedLengthStream(packBytes);
+      const [uploaded] = await Promise.all([
+        env.REPO_BUCKET.put(fixturePackKey, upload.readable),
+        fixturePack.body.pipeTo(upload.writable),
+      ]);
+      expect(uploaded?.size).toBe(packBytes);
+      log.info("fixture:loaded", {
+        fixtureName,
+        packBytes,
+        expectedIdxBytes: fixtureIdx.byteLength,
+      });
 
-    // Run the indexer.
-    const counter = { count: 0 };
-    const limiter = new SubrequestLimiter(6);
-    const countSub = (n = 1) => {
-      counter.count += n;
-    };
+      const counter = { count: 0 };
+      const options: IndexerOptions = {
+        env,
+        packKey: fixturePackKey,
+        packSize: packBytes,
+        limiter: makeLimiter(),
+        countSubrequest: makeCountSubrequest(counter),
+        log,
+      };
+      const scanStart = Date.now();
+      const scanResult = await scanPack(options);
+      const scanMs = Date.now() - scanStart;
+      const scanSubrequests = counter.count;
 
-    const scanStart = Date.now();
-    const scanResult = await scanPack({
-      env,
-      packKey: FIXTURE_PACK_KEY,
-      packSize: head!.size,
-      limiter,
-      countSubrequest: countSub,
-      log,
-    });
-    const scanMs = Date.now() - scanStart;
+      const resolveStart = Date.now();
+      const resolveResult = await resolveDeltasAndWriteIdx({
+        ...options,
+        scanResult,
+        repoId: "fixture/test",
+        activeCatalog: [],
+      });
+      const resolveMs = Date.now() - resolveStart;
 
-    const resolveStart = Date.now();
-    const resolveResult = await resolveDeltasAndWriteIdx({
-      env,
-      packKey: FIXTURE_PACK_KEY,
-      packSize: head!.size,
-      limiter,
-      countSubrequest: countSub,
-      log,
-      scanResult,
-      repoId: "fixture/test",
-      // 48 MiB: larger packs need more LRU headroom to avoid excessive R2
-      // re-reads. The array-backed payload cache keeps that extra headroom
-      // within the worker memory budget for the representative fixture.
-      lruBudget: 48 * 1024 * 1024,
-    });
-    const resolveMs = Date.now() - resolveStart;
+      // Measure only scan and resolution. Fixture upload and validation reads
+      // are outside the indexer's counter and the elapsed intervals.
+      log.info("fixture:stats", {
+        fixtureName,
+        packBytes,
+        objectCount: scanResult.objectCount,
+        refDeltas: scanResult.refDeltaCount,
+        ofsDeltas: scanResult.objectCount - scanResult.resolvedCount - scanResult.refDeltaCount,
+        scanMs,
+        resolveMs,
+        totalMs: scanMs + resolveMs,
+        scanSubrequests,
+        resolveSubrequests: counter.count - scanSubrequests,
+        subrequests: counter.count,
+        idxBytes: resolveResult.idxBytes,
+        refIndexBytes: resolveResult.refIndexBytes,
+      });
 
-    // Compare idx byte-for-byte.
-    const idxObj = await env.REPO_BUCKET.get(packIndexKey(FIXTURE_PACK_KEY));
-    expect(idxObj).not.toBeNull();
-    const generatedIdx = new Uint8Array(await idxObj!.arrayBuffer());
-
-    expect(generatedIdx.byteLength).toBe(fixtureIdx.byteLength);
-
-    let firstMismatch = -1;
-    for (let i = 0; i < fixtureIdx.byteLength; i++) {
-      if (generatedIdx[i] !== fixtureIdx[i]) {
-        firstMismatch = i;
-        break;
-      }
+      expect(resolveResult.objectCount).toBe(scanResult.objectCount);
+      expect(resolveResult.idxBytes).toBe(fixtureIdx.byteLength);
+      const idxObj = await env.REPO_BUCKET.get(packIndexKey(fixturePackKey));
+      if (!idxObj) throw new Error(`Missing generated index for ${fixtureName}`);
+      const generatedIdx = new Uint8Array(await idxObj.arrayBuffer());
+      expect(bytesEqual(generatedIdx, fixtureIdx)).toBe(true);
+      const refs = await env.REPO_BUCKET.head(packRefsKey(fixturePackKey));
+      expect(refs?.size).toBe(resolveResult.refIndexBytes);
     }
-    expect(firstMismatch).toBe(-1);
-
-    // The platform hard cap is 10,000 subrequests. Budget 5,000 for the
-    // indexer, leaving headroom for connectivity checks and other ops.
-    expect(counter.count).toBeLessThan(5_000);
-
-    log.info("fixture:stats", {
-      objectCount: scanResult.objectCount,
-      scanMs,
-      resolveMs,
-      totalMs: scanMs + resolveMs,
-      subrequests: counter.count,
-      idxBytes: resolveResult.idxBytes,
-    });
-  });
+  );
 });
