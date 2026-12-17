@@ -1,5 +1,6 @@
 import type { Ref } from "@/worker/git";
 import { classifyRef, formatRefOption } from "@/shared/git/ref-display";
+import { isHttpError } from "@/shared/web";
 import { isRequestPrivate, loadHeadAndRefsCached, resolveUiRepoAccess } from "./helpers";
 import type { AppContext } from "../hono";
 
@@ -26,8 +27,8 @@ export async function handleRefsApi(c: AppContext<"/:owner/:repo/api/refs">) {
     return new Response(
       JSON.stringify({ branches: [], tags: [], error: e instanceof Error ? e.message : String(e) }),
       {
-        status: 500,
-        headers: { "Content-Type": "application/json" },
+        status: isHttpError(e) ? e.status : 500,
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
       }
     );
   }

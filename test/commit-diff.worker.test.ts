@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { env, exports as workerExports } from "cloudflare:workers";
 import { encodeGitObject, listCommitChangedFiles, readCommitFilePatch } from "@/worker/git";
+import { buildCacheKeyFrom, cacheGetJSON } from "@/worker/cache";
 import { uniqueRepoId, runDOWithRetry, type RepoDOStubFactory } from "./util/test-helpers";
 import { setupRepoForTests } from "./util/repoSeed";
 import { registerTestPack } from "./util/packed-repo";
@@ -192,6 +193,46 @@ describe("commit diff v1", () => {
       { path: "config", changeType: "D" },
       { path: "config/settings.json", changeType: "A" },
     ]);
+    const deleted = await readCommitFilePatch(env, repoId, nextCommit.oid, "config");
+    expect(deleted.changeType).toBe("D");
+    expect(deleted.patch).toContain("-legacy");
+    const added = await readCommitFilePatch(env, repoId, nextCommit.oid, "config/settings.json");
+    expect(added.changeType).toBe("A");
+    expect(added.patch).toContain("+nested");
+  });
+
+  it("resolves a single patch beyond a truncated summary without caching a partial result", async () => {
+    const repo = uniqueRepoId("r-diff-wide");
+    const { doName: repoId } = await setupRepoForTests(env, "o", repo);
+    const id = env.REPO_DO.idFromName(repoId);
+    const getStub = () => env.REPO_DO.get(id);
+    const blob = await createBlob("last file\n");
+    const tree = await createTree(
+      Array.from({ length: 301 }, (_, index) => ({
+        mode: "100644",
+        name: `file-${String(index).padStart(3, "0")}.txt`,
+        oid: blob.oid,
+      }))
+    );
+    const commit = await createCommit({ treeOid: tree.oid, message: "wide tree" });
+    await packAll(repoId, getStub, [blob, tree, commit]);
+    const url = `https://example.com/o/${repo}/commit/${commit.oid}`;
+    const summary = await workerExports.default.fetch(url);
+    expect(summary.status).toBe(200);
+    expect(await summary.text()).toContain("max_files");
+    const key = buildCacheKeyFrom(new Request(url), "/_cache/commit-diff", {
+      repo: repoId,
+      oid: commit.oid,
+      v: "2",
+    });
+    expect(await cacheGetJSON(key)).toBeNull();
+
+    const patch = await workerExports.default.fetch(`${url}/diff?path=file-300.txt`);
+    expect(patch.status).toBe(200);
+    expect(await patch.json()).toMatchObject({
+      changeType: "A",
+      patch: expect.stringContaining("+last file"),
+    });
   });
 
   it("truncates when maxFiles is exceeded", async () => {
@@ -291,6 +332,15 @@ describe("commit diff v1", () => {
     expect(patch.patch).toContain("+++ b/note.txt");
     expect(patch.patch).toContain("-before");
     expect(patch.patch).toContain("+after");
+    const limited = await readCommitFilePatch(env, repoId, headCommit.oid, "note.txt", undefined, {
+      maxBlobBytes: 2,
+    });
+    expect(limited).toMatchObject({
+      skipped: true,
+      skipReason: "too_large",
+      oldTooLarge: true,
+      newTooLarge: true,
+    });
   });
 
   it("skips binary patch previews", async () => {
@@ -424,6 +474,12 @@ describe("commit diff v1", () => {
     expect(html).toContain("Compared against first parent");
     expect(html).toContain("Show patch");
     expect(html).toContain("beta.txt");
+    expect((await readCommitFilePatch(env, repoId, mergeCommit.oid, "alpha.txt")).skipReason).toBe(
+      "not_found"
+    );
+    expect((await readCommitFilePatch(env, repoId, mergeCommit.oid, "beta.txt")).changeType).toBe(
+      "A"
+    );
     expect(html).toContain(
       `/${owner}/${repo}/blob?ref=${encodeURIComponent(mergeCommit.oid)}&amp;path=beta.txt`
     );

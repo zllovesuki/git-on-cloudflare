@@ -20,8 +20,8 @@ type RenderUiDocumentOptions = {
 
 /**
  * Renders a registered React SSR document with the headers used by route pages.
- * Callers still choose the cache policy because owner listings are cacheable
- * while repository views intentionally remain no-store.
+ * Only anonymous responses may use the caller's public cache policy.
+ * The shared shell includes account details whenever a viewer is present.
  */
 export async function renderUiDocumentResponse(
   env: Env,
@@ -38,9 +38,12 @@ export async function renderUiDocumentResponse(
   for (const [name, value] of Object.entries(HTML_HEADERS)) {
     if (!headers.has(name)) headers.set(name, value);
   }
-  if (!headers.has("Cache-Control")) {
+  if (options.viewer) {
+    headers.set("Cache-Control", "no-store");
+  } else if (!headers.has("Cache-Control")) {
     headers.set("Cache-Control", options.cacheControl ?? "no-store, no-cache, must-revalidate");
   }
+  if (headers.get("Cache-Control")?.includes("public")) headers.append("Vary", "Cookie");
 
   return new Response(body, {
     status: options.status ?? 200,

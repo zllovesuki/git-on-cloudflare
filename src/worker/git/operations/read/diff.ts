@@ -6,11 +6,10 @@ import type {
   CommitFilePatchResult,
   TreeEntry,
 } from "./types";
-import { readTree, isTreeMode, joinTreePath } from "./tree";
+import { findTreeEntry, readTree, isTreeMode, joinTreePath } from "./tree";
 import { readCommitInfo } from "./commits";
 import { readBlob } from "./objects";
 import { bytesToText, detectBinary } from "@/shared/web";
-import { buildCacheKeyFrom, cacheOrLoadJSONForRequestWithTTL } from "@/worker/cache";
 
 export async function listCommitChangedFiles(
   env: Env,
@@ -351,11 +350,9 @@ function formatUnifiedRange(start: number, count: number): string {
 function buildUnifiedPatch(
   path: string,
   changeType: CommitDiffChangeType,
-  oldText: string,
-  newText: string
+  oldLines: string[],
+  newLines: string[]
 ): string {
-  const oldLines = toPatchLines(oldText);
-  const newLines = toPatchLines(newText);
   const ops = diffLines(oldLines, newLines);
   const changeIndexes = ops
     .map((op, index) => ({ op, index }))
@@ -407,32 +404,6 @@ function buildUnifiedPatch(
   return `${out.join("\n")}\n`;
 }
 
-async function loadCommitDiffResultCached(
-  env: Env,
-  repoId: string,
-  oid: string,
-  cacheCtx?: CacheContext
-): Promise<CommitDiffResult> {
-  if (!cacheCtx) {
-    return await listCommitChangedFiles(env, repoId, oid);
-  }
-  const diffCacheKey = buildCacheKeyFrom(cacheCtx.req, "/_cache/commit-diff", {
-    repo: repoId,
-    oid,
-    v: "1",
-  });
-  const diff = await cacheOrLoadJSONForRequestWithTTL<CommitDiffResult>(
-    cacheCtx,
-    diffCacheKey,
-    async () => await listCommitChangedFiles(env, repoId, oid, cacheCtx),
-    () => 86400
-  );
-  if (!diff) {
-    throw new Error("Commit diff not found");
-  }
-  return diff;
-}
-
 export async function readCommitFilePatch(
   env: Env,
   repoId: string,
@@ -448,9 +419,22 @@ export async function readCommitFilePatch(
   const maxBlobBytes = Math.max(1, Math.floor(opts?.maxBlobBytes ?? 128 * 1024));
   const maxPatchBytes = Math.max(1, Math.floor(opts?.maxPatchBytes ?? 256 * 1024));
   const maxLines = Math.max(1, Math.floor(opts?.maxLines ?? 4000));
-  const diff = await loadCommitDiffResultCached(env, repoId, oid, cacheCtx);
-  const entry = diff.entries.find((candidate) => candidate.path === path);
-  if (!entry) {
+  // The summary may be truncated. Resolve the path on each side independently
+  // so a single patch never depends on the rest of a large commit.
+  const commit = await readCommitInfo(env, repoId, oid, cacheCtx);
+  const parent = commit.parents[0]
+    ? await readCommitInfo(env, repoId, commit.parents[0], cacheCtx)
+    : undefined;
+  const parts = path.split("/");
+  const [before, after] = await Promise.all([
+    parent && findTreeEntry(env, repoId, parent.tree, parts, cacheCtx),
+    findTreeEntry(env, repoId, commit.tree, parts, cacheCtx),
+  ]);
+  // For a file changing into a directory, the old path is a deletion and
+  // files nested under the new directory are additions (and vice versa).
+  const oldFile = before && !isTreeMode(before.mode) ? before : undefined;
+  const newFile = after && !isTreeMode(after.mode) ? after : undefined;
+  if (oldFile?.oid === newFile?.oid && oldFile?.mode === newFile?.mode) {
     return {
       path,
       changeType: "M",
@@ -460,24 +444,25 @@ export async function readCommitFilePatch(
   }
 
   const result: CommitFilePatchResult = {
-    path: entry.path,
-    changeType: entry.changeType,
-    oldOid: entry.oldOid,
-    newOid: entry.newOid,
+    path,
+    changeType: !oldFile ? "A" : !newFile ? "D" : "M",
+    oldOid: oldFile?.oid,
+    newOid: newFile?.oid,
   };
 
   const [oldBlob, newBlob] = await Promise.all([
-    entry.oldOid
-      ? readBlob(env, repoId, entry.oldOid, cacheCtx)
-      : Promise.resolve({ content: null, type: null }),
-    entry.newOid
-      ? readBlob(env, repoId, entry.newOid, cacheCtx)
-      : Promise.resolve({ content: null, type: null }),
+    oldFile && readBlob(env, repoId, oldFile.oid, cacheCtx, maxBlobBytes),
+    newFile && readBlob(env, repoId, newFile.oid, cacheCtx, maxBlobBytes),
   ]);
 
+  if (oldBlob?.tooLarge) result.oldTooLarge = true;
+  if (newBlob?.tooLarge) result.newTooLarge = true;
+  if (result.oldTooLarge || result.newTooLarge) {
+    return { ...result, skipped: true, skipReason: "too_large" };
+  }
   if (
-    (entry.oldOid && (oldBlob.type !== "blob" || !oldBlob.content)) ||
-    (entry.newOid && (newBlob.type !== "blob" || !newBlob.content))
+    (oldBlob && (oldBlob.type !== "blob" || !oldBlob.content)) ||
+    (newBlob && (newBlob.type !== "blob" || !newBlob.content))
   ) {
     return {
       ...result,
@@ -486,18 +471,8 @@ export async function readCommitFilePatch(
     };
   }
 
-  const oldContent = oldBlob.content ?? new Uint8Array(0);
-  const newContent = newBlob.content ?? new Uint8Array(0);
-
-  if (oldContent.byteLength > maxBlobBytes) result.oldTooLarge = true;
-  if (newContent.byteLength > maxBlobBytes) result.newTooLarge = true;
-  if (result.oldTooLarge || result.newTooLarge) {
-    return {
-      ...result,
-      skipped: true,
-      skipReason: "too_large",
-    };
-  }
+  const oldContent = oldBlob?.content ?? new Uint8Array(0);
+  const newContent = newBlob?.content ?? new Uint8Array(0);
 
   if (detectBinary(oldContent) || detectBinary(newContent)) {
     return {
@@ -520,7 +495,7 @@ export async function readCommitFilePatch(
     };
   }
 
-  const patch = buildUnifiedPatch(path, entry.changeType, oldText, newText);
+  const patch = buildUnifiedPatch(path, result.changeType, oldLines, newLines);
   if (new TextEncoder().encode(patch).byteLength > maxPatchBytes) {
     return {
       ...result,

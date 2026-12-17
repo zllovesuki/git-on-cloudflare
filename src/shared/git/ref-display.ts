@@ -4,6 +4,11 @@ export type RefLike = {
   name: string;
 };
 
+export type RefOption = {
+  name: string;
+  displayName: string;
+};
+
 export function shortRefName(refName: string): string {
   return refName.replace(/^refs\/(heads|tags)\//, "");
 }
@@ -14,11 +19,12 @@ export function classifyRef(refName: string): RefKind {
   return "other";
 }
 
-export function formatRefOption(ref: RefLike): { name: string; displayName: string } {
-  const short = shortRefName(ref.name);
+export function formatRefOption(ref: RefLike): RefOption {
+  // Branches and tags can have the same short name. Keep the namespace in
+  // links and the entire short name for filtering, even when CSS clips it.
   return {
-    name: encodeURIComponent(short),
-    displayName: short.length > 30 ? `${short.slice(0, 27)}...` : short,
+    name: encodeURIComponent(ref.name),
+    displayName: shortRefName(ref.name),
   };
 }
 

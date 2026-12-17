@@ -5,12 +5,17 @@ import {
   readCommitInfo,
   listCommitChangedFiles,
   readCommitFilePatch,
+  resolveRef,
 } from "@/worker/git";
-import { isValidPath, formatWhen, OID_RE } from "@/shared/web";
+import { isValidPath, isValidRef, formatWhen, OID_RE } from "@/shared/web";
+import { shortRefName } from "@/shared/git/ref-display";
 import { handleError } from "@/client/server/error";
-import { buildCacheKeyFrom, cacheOrLoadJSONForRequestWithTTL } from "@/worker/cache";
+import {
+  buildCacheKeyFrom,
+  cacheOrLoadJSONForRequest,
+  cacheOrLoadJSONForRequestWithTTL,
+} from "@/worker/cache";
 import { badRequest, isRequestPrivate, loadUiRepoActivity, resolveUiRepoAccess } from "./helpers";
-import { isValidRef } from "@/shared/web";
 import type { AppContext } from "../hono";
 import { renderUiDocumentResponse } from "../uiResponse";
 
@@ -32,81 +37,82 @@ export async function handleCommits(c: AppContext<"/:owner/:repo/commits">) {
       refEnc: encodeURIComponent(ref),
     });
   }
-  const pageRaw = u.searchParams.get("page") || "";
+  const pageRaw = Number(u.searchParams.get("page") || "0");
   const perRaw = Number(u.searchParams.get("per_page") || "25");
   const perPage = Number.isFinite(perRaw) ? Math.max(5, Math.min(100, Math.floor(perRaw))) : 25;
+  const page =
+    Number.isSafeInteger(pageRaw) && pageRaw >= 0 && Number.isSafeInteger(pageRaw * perPage)
+      ? pageRaw
+      : 0;
+  const cursor = u.searchParams.get("cursor");
+  const snapshot = u.searchParams.get("tip");
+  if ((cursor !== null && !OID_RE.test(cursor)) || (snapshot !== null && !OID_RE.test(snapshot))) {
+    return badRequest(env, "Invalid history link", "History cursors must be full commit IDs", {
+      owner,
+      repo,
+      refEnc: encodeURIComponent(ref),
+    });
+  }
   try {
-    let page = Number(pageRaw);
-    if (!Number.isFinite(page) || page < 0) page = 0;
-    const offset = page * perPage;
-
+    // Pin navigation to the original tip even if the branch moves mid-walk.
+    // Older continues at the next parent. A numbered URL without a cursor
+    // walks from the tip and works for existing bookmarks and Newer links.
+    const tip = snapshot ?? (await resolveRef(env, repoId, ref, cacheCtx));
+    if (!tip) throw new Error("Ref not found");
+    const start = cursor ?? tip;
+    const offset = cursor ? 0 : page * perPage;
     const loader = async () => {
       const commits = await listCommitsFirstParentRange(
         env,
         repoId,
-        ref,
+        start,
         offset,
         perPage,
         cacheCtx
       );
-      return commits.map((c) => ({
-        oid: c.oid,
-        shortOid: c.oid.slice(0, 7),
-        firstLine: (c.message || "").split(/\r?\n/, 1)[0],
-        authorName: c.author?.name || "",
-        when: c.author ? formatWhen(c.author.when, c.author.tz) : "",
-        isMerge: Array.isArray(c.parents) && c.parents.length > 1,
-      }));
+      return {
+        items: commits.map((commit) => ({
+          oid: commit.oid,
+          shortOid: commit.oid.slice(0, 7),
+          firstLine: commit.message.split(/\r?\n/, 1)[0],
+          authorName: commit.author?.name || "",
+          when: commit.author ? formatWhen(commit.author.when, commit.author.tz) : "",
+          isMerge: commit.parents.length > 1,
+        })),
+        next: commits.at(-1)?.parents[0],
+      };
     };
     const cacheKey = buildCacheKeyFrom(c.req.raw, "/_cache/commits", {
       repo: repoId,
-      ref,
+      start,
       per_page: String(perPage),
-      page: String(page),
       offset: String(offset),
     });
-    const commitsView = await cacheOrLoadJSONForRequestWithTTL<
-      Array<{
-        oid: string;
-        shortOid: string;
-        firstLine: string;
-        authorName: string;
-        when: string;
-      }>
-    >(cacheCtx, cacheKey, loader, () => {
-      const isOid = OID_RE.test(ref);
-      const isTag = ref.startsWith("refs/tags/");
-      // Branch commits: 300s; Tags/OIDs (immutable): 3600s
-      return isOid || isTag ? 3600 : 300;
-    });
-    const list = commitsView || [];
-    const last = list[list.length - 1]?.oid || "";
+    const history = await cacheOrLoadJSONForRequest(cacheCtx, cacheKey, loader, 3600);
     const refEnc = encodeURIComponent(ref);
+    const pageHref = (number: number, size: number) =>
+      `/${owner}/${repo}/commits?ref=${refEnc}&page=${number}&per_page=${size}&tip=${tip}`;
     const pager = {
       perPageLinks: [10, 25, 50].map((n) => ({
         text: String(n),
-        href: `/${owner}/${repo}/commits?ref=${refEnc}&page=${page}&per_page=${n}`,
+        href: pageHref(Math.floor((page * perPage) / n), n),
       })),
-      newerHref:
-        page > 0
-          ? `/${owner}/${repo}/commits?ref=${refEnc}&page=${page - 1}&per_page=${perPage}`
-          : undefined,
-      olderHref:
-        last && list.length === perPage
-          ? `/${owner}/${repo}/commits?ref=${refEnc}&page=${page + 1}&per_page=${perPage}`
-          : undefined,
+      newerHref: page > 0 ? pageHref(page - 1, perPage) : undefined,
+      olderHref: history?.next
+        ? `${pageHref(page + 1, perPage)}&cursor=${history.next}`
+        : undefined,
     };
     const progress = await loadUiRepoActivity(env, access);
     return renderUiDocumentResponse(
       env,
       "commits",
       {
-        title: `Commits on ${ref} · ${owner}/${repo}`,
+        title: `Commits on ${shortRefName(ref)} · ${owner}/${repo}`,
         owner,
         repo,
         ref,
         refEnc,
-        commits: list,
+        commits: history?.items ?? [],
         pager,
         progress,
       },
@@ -212,13 +218,13 @@ export async function handleCommitDiff(c: AppContext<"/:owner/:repo/commit/:oid/
       repo: repoId,
       oid,
       path,
-      v: "1",
+      v: "2",
     });
     const patch = await cacheOrLoadJSONForRequestWithTTL<CommitFilePatchResult>(
       cacheCtx,
       patchCacheKey,
       loader,
-      () => 86400
+      (value) => (value.skipReason === "not_found" ? 0 : 86400)
     );
     return new Response(JSON.stringify(patch), {
       headers: {
@@ -263,13 +269,13 @@ export async function handleCommit(c: AppContext<"/:owner/:repo/commit/:oid">) {
     const diffCacheKey = buildCacheKeyFrom(c.req.raw, "/_cache/commit-diff", {
       repo: repoId,
       oid,
-      v: "1",
+      v: "2",
     });
     const diff = await cacheOrLoadJSONForRequestWithTTL<CommitDiffResult>(
       cacheCtx,
       diffCacheKey,
       diffLoader,
-      () => 86400
+      (value) => (value.truncated ? 0 : 86400)
     );
     const when = commit.author ? formatWhen(commit.author.when, commit.author.tz) : "";
     const parents = (commit.parents || []).map((p) => ({ oid: p, short: p.slice(0, 7) }));

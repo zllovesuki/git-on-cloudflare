@@ -5,7 +5,7 @@ import type { PackRefIndexStatus } from "@/shared/git/types";
 import type { Viewer } from "@/client/server/viewer";
 import { getHeadAndRefs } from "@/worker/git";
 import { shortRefName } from "@/shared/git/ref-display";
-import { formatSize, HttpError, isValidOwnerRepo } from "@/shared/web";
+import { formatSize, HttpError, isValidOwnerRepo, OID_RE } from "@/shared/web";
 import { handleError } from "@/client/server/error";
 import { buildCacheKeyFrom, cacheOrLoadJSONForRequest } from "@/worker/cache";
 import { isRequestPrivate, markRequestPrivate } from "@/worker/cache/policy";
@@ -69,19 +69,11 @@ export async function loadHeadAndRefsCached(
   cacheCtx: CacheContext,
   repoId: string
 ): Promise<{ head: HeadInfo | undefined; refs: Ref[] } | null> {
-  const loader = async (): Promise<{ head: HeadInfo | undefined; refs: Ref[] } | null> => {
-    try {
-      const res = await getHeadAndRefs(env, repoId, cacheCtx);
-      return { head: res.head, refs: res.refs };
-    } catch {
-      return null;
-    }
-  };
   const cacheKeyRefs = buildCacheKeyFrom(cacheCtx.req, "/_cache/refs", { repo: repoId });
-  return cacheOrLoadJSONForRequest<{ head: HeadInfo | undefined; refs: Ref[] }>(
+  return cacheOrLoadJSONForRequest(
     cacheCtx,
     cacheKeyRefs,
-    loader,
+    () => getHeadAndRefs(env, repoId, cacheCtx),
     60
   );
 }
@@ -329,6 +321,26 @@ export async function resolveAdminApiRepoAccess(c: AppContext): Promise<AdminRep
 
 export function getDefaultBranchFromHead(head: HeadInfo | undefined): string {
   return head?.target ? shortRefName(head.target) : "main";
+}
+
+/** Labels can be short, but links must distinguish a tag from a branch with the same name. */
+export function buildPathNavigation(owner: string, repo: string, ref: string, path: string) {
+  const parts = path.split("/").filter(Boolean);
+  const root = `/${owner}/${repo}/tree?ref=${encodeURIComponent(ref)}`;
+  const breadcrumbs = [
+    {
+      name: OID_RE.test(ref) ? ref.slice(0, 7) + "..." : shortRefName(ref),
+      href: parts.length ? root : null,
+    },
+    ...parts.map((name, index) => ({
+      name,
+      href:
+        index === parts.length - 1
+          ? null
+          : `${root}&path=${encodeURIComponent(parts.slice(0, index + 1).join("/"))}`,
+    })),
+  ];
+  return { breadcrumbs, parentHref: breadcrumbs.at(-2)?.href ?? null };
 }
 
 function collectPackKeys(state: Partial<DebugStateSnapshot>): string[] {

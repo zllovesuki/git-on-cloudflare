@@ -2,14 +2,21 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { env, exports as workerExports } from "cloudflare:workers";
 
 import type { CommitFilePatchResult } from "@/shared/git/types";
-import { buildCacheKeyFrom, cacheGetJSON, cachePutJSON } from "@/worker/cache";
+import {
+  buildCacheKeyFrom,
+  buildObjectCacheKey,
+  cacheGetJSON,
+  cachePutJSON,
+  cachePutObject,
+} from "@/worker/cache";
 import { newPrefixedId } from "@/worker/common";
 import { createDb } from "@/worker/db/d1/client";
+import { loadHeadAndRefsCached } from "@/worker/routes/ui/helpers";
 import { insertUserIfNew, claimNamespace, insertMembershipIfMissing } from "@/worker/db/d1/dal";
 
 import { ensureD1Migrations } from "./util/d1Setup";
 import { mintSessionCookie, seedRepo } from "./util/repoSeed";
-import { seedPackFirstRepo } from "./util/pack-first";
+import { createTestCacheContext, seedPackFirstRepo } from "./util/pack-first";
 
 beforeAll(async () => {
   await ensureD1Migrations(env);
@@ -38,6 +45,37 @@ async function makeMember(
   return { userId, cookieHeader: await mintSessionCookie(env, userId) };
 }
 
+it("only shares anonymous owner listings, even when all repositories are public", async () => {
+  const ns = `cp-owner-${Math.random().toString(36).slice(2, 8)}`;
+  const member = await makeMember(ns);
+  await seedRepo(env, { namespaceSlug: ns, repoSlug: "site", userId: member.userId });
+  const url = `https://example.com/${ns}`;
+  const anonymous = await workerExports.default.fetch(url);
+  expect(anonymous.status).toBe(200);
+  expect(anonymous.headers.get("Cache-Control")).toContain("public");
+  expect(anonymous.headers.get("Vary")).toContain("Cookie");
+  const personalized = await workerExports.default.fetch(url, {
+    headers: { Cookie: member.cookieHeader },
+  });
+  expect(personalized.status).toBe(200);
+  expect(personalized.headers.get("Cache-Control")).toBe("no-store");
+});
+
+it("keeps an unavailable ref snapshot distinct from an empty repository", async () => {
+  const repoId = `o/cp-refs-${Math.random().toString(36).slice(2, 8)}`;
+  const cacheCtx = createTestCacheContext(`https://example.com/${repoId}/api/refs`);
+  cacheCtx.memo = {
+    limiter: {
+      run: async () => {
+        throw new Error("RPC unavailable");
+      },
+    },
+  };
+  await expect(loadHeadAndRefsCached(env, cacheCtx, repoId)).rejects.toMatchObject({ status: 503 });
+  const key = buildCacheKeyFrom(cacheCtx.req, "/_cache/refs", { repo: repoId });
+  expect(await cacheGetJSON(key)).toBeNull();
+});
+
 // The /commit/:oid/diff?path= endpoint stores a `CommitFilePatchResult`
 // under `/_cache/commit-patch` keyed by repo+oid+path+v. The fixture
 // `seedPackFirstRepo` creates a real README.md change, so the loader,
@@ -64,7 +102,7 @@ describe("cache-policy: private repos bypass shared cache", () => {
         `https://example.com/${ns}/${repoSlug}/commit/${seeded.nextCommit.oid}/diff?path=README.md`
       ),
       "/_cache/commit-patch",
-      { repo: repoId, oid: seeded.nextCommit.oid, path: "README.md", v: "1" }
+      { repo: repoId, oid: seeded.nextCommit.oid, path: "README.md", v: "2" }
     );
     // Pre-clear in case a previous test seeded it.
     expect(await cacheGetJSON(cacheKey)).toBeNull();
@@ -108,7 +146,7 @@ describe("cache-policy: private repos bypass shared cache", () => {
         `https://example.com/${ns}/${repoSlug}/commit/${seeded.nextCommit.oid}/diff?path=README.md`
       ),
       "/_cache/commit-patch",
-      { repo: repoId, oid: seeded.nextCommit.oid, path: "README.md", v: "1" }
+      { repo: repoId, oid: seeded.nextCommit.oid, path: "README.md", v: "2" }
     );
     // Workers Cache writes are best-effort in vitest pool workers; the
     // assertion below confirms the poison body is what we'd serve if cache
@@ -148,10 +186,24 @@ describe("cache-policy: private repos bypass shared cache", () => {
       { headers: { Cookie: member.cookieHeader } }
     );
     expect(privateRes.status).toBe(200);
+    expect(privateRes.headers.get("Cache-Control")).toContain("no-store");
     const body = (await privateRes.json()) as CommitFilePatchResult;
     expect(body.path).toBe("README.md");
     expect(body.skipped).not.toBe(true);
     expect(body.skipReason).not.toBe("binary");
     expect(typeof body.patch).toBe("string");
+
+    // Raw reads must also bypass public bytes cached before a visibility flip.
+    const rawUrl = `https://example.com/${repoId}/raw?oid=${seeded.nextBlob.oid}`;
+    await cachePutObject(
+      buildObjectCacheKey(new Request(rawUrl), repoId, seeded.nextBlob.oid),
+      "blob",
+      new TextEncoder().encode("stale")
+    );
+    const raw = await workerExports.default.fetch(rawUrl, {
+      headers: { Cookie: member.cookieHeader },
+    });
+    expect(raw.headers.get("Cache-Control")).toBe("no-store");
+    expect(await raw.text()).toBe("version two\n");
   });
 });

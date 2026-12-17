@@ -3,18 +3,24 @@ import { isSymlinkMode, isTreeMode, readPath } from "@/worker/git";
 import {
   isValidRef,
   isValidPath,
-  bytesToText,
+  isHttpError,
   getFileIconName,
-  getHighlightLangsForBlobSmart,
   type FileIconName,
 } from "@/shared/web";
 import { renderUiView } from "@/client/server/render";
 import { handleError } from "@/client/server/error";
 import { buildCacheKeyFrom, cacheOrLoadJSONForRequestWithTTL } from "@/worker/cache";
-import { badRequest, isRequestPrivate, loadUiRepoActivity, resolveUiRepoAccess } from "./helpers";
+import {
+  badRequest,
+  buildPathNavigation,
+  isRequestPrivate,
+  loadUiRepoActivity,
+  resolveUiRepoAccess,
+} from "./helpers";
 import type { AppContext } from "../hono";
 import { renderUiDocumentResponse } from "../uiResponse";
 import type { ReadPathResult } from "@/worker/git";
+import { renderBlobPreview } from "./blob";
 
 export async function handleTree(c: AppContext<"/:owner/:repo/tree">) {
   const env = c.env;
@@ -48,7 +54,8 @@ export async function handleTree(c: AppContext<"/:owner/:repo/tree">) {
   const loadTree = async (): Promise<ReadPathResult | null> => {
     try {
       return await readPath(env, repoId, ref, path, cacheCtx);
-    } catch {
+    } catch (error) {
+      if (isHttpError(error)) throw error;
       return null;
     }
   };
@@ -56,12 +63,14 @@ export async function handleTree(c: AppContext<"/:owner/:repo/tree">) {
     repo: repoId,
     ref,
     path,
+    v: "2",
   });
   const result = await cacheOrLoadJSONForRequestWithTTL<ReadPathResult | null>(
     cacheCtx,
     cacheKeyTree,
     loadTree,
-    (value) => (value && value.type === "tree" ? 60 : 300)
+    // Blob bytes already have a binary cache. JSON would lose the Uint8Array.
+    (value) => (value?.type === "tree" ? 60 : 0)
   );
 
   // Handle missing tree/blob result gracefully (path not found inside an
@@ -136,30 +145,6 @@ export async function handleTree(c: AppContext<"/:owner/:repo/tree">) {
           };
         });
       }
-      // Generate breadcrumbs and parent link
-      const parts = (path || "").split("/").filter(Boolean);
-      // Truncate ref if too long (e.g., commit hashes)
-      const refDisplay = ref.length > 20 ? ref.slice(0, 7) + "..." : ref;
-      const breadcrumbs = [
-        {
-          name: refDisplay,
-          href: parts.length > 0 ? `/${owner}/${repo}/tree?ref=${encodeURIComponent(ref)}` : null,
-        },
-        ...parts.map((part, i) => {
-          const subPath = parts.slice(0, i + 1).join("/");
-          const isLast = i === parts.length - 1;
-          return {
-            name: part,
-            href: isLast
-              ? null
-              : `/${owner}/${repo}/tree?ref=${encodeURIComponent(ref)}&path=${encodeURIComponent(subPath)}`,
-          };
-        }),
-      ];
-      const parentHref =
-        parts.length > 0
-          ? `/${owner}/${repo}/tree?ref=${encodeURIComponent(ref)}&path=${encodeURIComponent(parts.slice(0, -1).join("/"))}`
-          : null;
       const progress = await loadUiRepoActivity(env, access);
       const viewer = access.viewer;
       return renderUiDocumentResponse(
@@ -171,8 +156,7 @@ export async function handleTree(c: AppContext<"/:owner/:repo/tree">) {
           repo,
           refEnc: encodeURIComponent(ref),
           progress,
-          breadcrumbs,
-          parentHref,
+          ...buildPathNavigation(owner, repo, ref, path),
           entries,
         },
         {
@@ -182,36 +166,7 @@ export async function handleTree(c: AppContext<"/:owner/:repo/tree">) {
         }
       );
     } else {
-      const raw = `/${owner}/${repo}/raw?oid=${encodeURIComponent(result.oid)}`;
-      const text = bytesToText(result.content);
-      const lineCount = text === "" ? 0 : text.split(/\r?\n/).length;
-      const title = path || result.oid;
-      const langs = getHighlightLangsForBlobSmart(title, text);
-      const codeLang = langs[0] || null;
-      const progress = await loadUiRepoActivity(env, access);
-      const viewer = access.viewer;
-      return renderUiDocumentResponse(
-        env,
-        "blob",
-        {
-          title: `${title} · ${owner}/${repo}`,
-          owner,
-          repo,
-          refEnc: encodeURIComponent(ref),
-          progress,
-          fileName: title,
-          viewRawHref: `/${owner}/${repo}/raw?oid=${encodeURIComponent(result.oid)}&view=1&name=${encodeURIComponent(title)}`,
-          rawHref: raw,
-          codeText: text,
-          codeLang,
-          lineCount,
-        },
-        {
-          cacheControl: isPrivate ? "no-store" : undefined,
-          failureBody: "Failed to render view",
-          viewer,
-        }
-      );
+      return renderBlobPreview(env, access, ref, path, result);
     }
   } catch (e) {
     return handleError(env, e, `${owner}/${repo} · Tree`, {

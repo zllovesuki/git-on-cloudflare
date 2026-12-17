@@ -1,7 +1,8 @@
+import type { CachedObject } from "@/worker/cache";
 import type { Head, Ref, RepoStateSchema } from "@/worker/do/repo/repoState";
 import type { TreeEntry } from "@/worker/git/operations/read/types";
 
-import { concatChunks, encodeGitObject } from "@/worker/git/core";
+import { concatChunks, encodeGitObject, type EncodedGitObject } from "@/worker/git/core";
 import { hexToBytes } from "@/worker/common";
 import { asTypedStorage, objKey } from "@/worker/do/repo/repoState";
 import { doPrefix, r2LooseKey, r2PackKey } from "@/worker/keys";
@@ -10,22 +11,24 @@ import {
   listActivePackCatalog,
   listPackCatalog,
   upsertPackCatalogRow,
+  type PackCatalogRow,
 } from "@/worker/do/repo/db";
 import { buildPack } from "./git-pack";
 import { indexTestPack } from "./test-indexer";
 import { runDOWithRetry, type RepoDOStubFactory } from "./do-retry";
 
-export type EncodedGitObject = Awaited<ReturnType<typeof encodeGitObject>>;
-
-export type SeedLegacyPackedRepoArgs = {
+type SeedPackedRepoArgs = {
   env: Env;
   repoId: string;
   getStub: RepoDOStubFactory;
+  mirrorLooseToR2?: boolean;
+};
+
+type SeedPackedRepoStateArgs = SeedPackedRepoArgs & {
   packs: Array<{ name: string; packBytes: Uint8Array }>;
   refs?: Ref[];
   head?: Head;
   looseObjects?: EncodedGitObject[];
-  mirrorLooseToR2?: boolean;
 };
 
 export type SeedPackedRepoResult = {
@@ -41,8 +44,8 @@ export type SeedPackedRepoResult = {
 export type RepoCatalogStateSnapshot = {
   packsetVersion: number;
   nextPackSeq: number;
-  activeCatalog: Awaited<ReturnType<typeof listActivePackCatalog>>;
-  catalog: Awaited<ReturnType<typeof listPackCatalog>>;
+  activeCatalog: PackCatalogRow[];
+  catalog: PackCatalogRow[];
 };
 
 export function buildTreePayload(entries: TreeEntry[]): Uint8Array {
@@ -59,11 +62,11 @@ export function buildTreePayload(entries: TreeEntry[]): Uint8Array {
 }
 
 export async function seedPackedRepoState(
-  args: SeedLegacyPackedRepoArgs
+  args: SeedPackedRepoStateArgs
 ): Promise<{ getStub: RepoDOStubFactory; packKeys: string[] }> {
-  const packKeys: string[] = [];
+  if (args.packs.length === 0) throw new Error("seedPackedRepoState requires at least one pack");
 
-  await runDOWithRetry(args.getStub, async (_instance, state) => {
+  const packKeys = await runDOWithRetry(args.getStub, async (_instance, state) => {
     const prefix = doPrefix(state.id.toString());
     const store = asTypedStorage<RepoStateSchema>(state.storage);
     const db = getDb(state.storage);
@@ -79,20 +82,13 @@ export async function seedPackedRepoState(
       }
     }
 
-    for (const pack of packSpecs) {
-      packKeys.push(pack.packKey);
-    }
-
     let nextSeq = (await store.get("nextPackSeq")) || 1;
-    const catalogSoFar: import("@/worker/do/repo/db/schema").PackCatalogRow[] = [];
-    // Historical test helpers passed packs newest-first because `packList`
-    // mirrored that ordering. Preserve that caller contract for assertions and
-    // returned `packKeys`, but index oldest-to-newest so REF_DELTA bases in
-    // older packs are visible while newer packs are being indexed.
+    const catalogSoFar: PackCatalogRow[] = [];
+    // Input and returned keys follow the catalog's newest-first order. Index
+    // oldest-first so REF_DELTA bases are visible when newer packs need them.
     for (const pack of [...packSpecs].reverse()) {
       await args.env.REPO_BUCKET.put(pack.packKey, pack.packBytes);
 
-      // Pass already-indexed packs so REF_DELTA bases in earlier packs can be resolved
       const resolveResult = await indexTestPack(
         args.env,
         pack.packKey,
@@ -101,7 +97,7 @@ export async function seedPackedRepoState(
       );
 
       const seq = nextSeq++;
-      const row: import("@/worker/do/repo/db/schema").PackCatalogRow = {
+      const row: PackCatalogRow = {
         packKey: pack.packKey,
         kind: "receive",
         state: "active",
@@ -118,8 +114,6 @@ export async function seedPackedRepoState(
       catalogSoFar.push(row);
     }
 
-    if (packKeys.length === 0) throw new Error("seedPackedRepoState requires at least one pack");
-
     // Bump packset version and persist next sequence number
     const packsetVersion = ((await store.get("packsetVersion")) || 0) + 1;
     await store.put("packsetVersion", packsetVersion);
@@ -127,44 +121,13 @@ export async function seedPackedRepoState(
 
     if (args.refs) await store.put("refs", args.refs);
     if (args.head) await store.put("head", args.head);
+    return packSpecs.map((pack) => pack.packKey);
   });
 
   return { getStub: args.getStub, packKeys };
 }
 
-/** @deprecated Alias for backward compatibility during migration */
-export const seedLegacyPackedRepo = seedPackedRepoState;
-
-type SeedPackedRepoArgs = {
-  env: Env;
-  repoId: string;
-  getStub: RepoDOStubFactory;
-  options?: { mirrorLooseToR2?: boolean };
-};
-
-export async function seedPackedRepo(args: SeedPackedRepoArgs): Promise<SeedPackedRepoResult>;
-export async function seedPackedRepo(
-  env: Env,
-  repoId: string,
-  getStub: RepoDOStubFactory,
-  options?: { mirrorLooseToR2?: boolean }
-): Promise<SeedPackedRepoResult>;
-export async function seedPackedRepo(
-  envOrArgs: Env | SeedPackedRepoArgs,
-  repoId?: string,
-  getStub?: RepoDOStubFactory,
-  options?: { mirrorLooseToR2?: boolean }
-): Promise<SeedPackedRepoResult> {
-  const args =
-    "env" in envOrArgs
-      ? envOrArgs
-      : {
-          env: envOrArgs,
-          repoId: repoId!,
-          getStub: getStub!,
-          options,
-        };
-
+export async function seedPackedRepo(args: SeedPackedRepoArgs): Promise<SeedPackedRepoResult> {
   const author = "You <you@example.com> 0 +0000";
   const blobPayload = new TextEncoder().encode("hello from packed storage\n");
   const blob = await encodeGitObject("blob", blobPayload);
@@ -191,9 +154,7 @@ export async function seedPackedRepo(
   ]);
 
   const seeded = await seedPackedRepoState({
-    env: args.env,
-    repoId: args.repoId,
-    getStub: args.getStub,
+    ...args,
     packs: [{ name: "pack-initial.pack", packBytes }],
     refs: [
       { name: "refs/heads/main", oid: commit.oid },
@@ -201,7 +162,6 @@ export async function seedPackedRepo(
     ],
     head: { target: "refs/heads/main", oid: commit.oid },
     looseObjects: [blob, tree, commit, tag],
-    mirrorLooseToR2: args.options?.mirrorLooseToR2,
   });
 
   return {
@@ -229,41 +189,16 @@ export async function readRepoCatalogState(
   });
 }
 
-export async function deleteLooseObjectCopies(args: {
-  env: Env;
-  getStub: RepoDOStubFactory;
-  objectOids: string[];
-}): Promise<void>;
 export async function deleteLooseObjectCopies(
   env: Env,
   getStub: RepoDOStubFactory,
   objectOids: string[]
-): Promise<void>;
-export async function deleteLooseObjectCopies(
-  envOrArgs:
-    | Env
-    | {
-        env: Env;
-        getStub: RepoDOStubFactory;
-        objectOids: string[];
-      },
-  getStub?: RepoDOStubFactory,
-  objectOids?: string[]
 ): Promise<void> {
-  const args =
-    "env" in envOrArgs && "getStub" in envOrArgs && "objectOids" in envOrArgs
-      ? envOrArgs
-      : {
-          env: envOrArgs as Env,
-          getStub: getStub!,
-          objectOids: objectOids!,
-        };
-
-  await runDOWithRetry(args.getStub, async (_instance, state) => {
+  await runDOWithRetry(getStub, async (_instance, state) => {
     const prefix = doPrefix(state.id.toString());
-    for (const oid of args.objectOids) {
+    for (const oid of objectOids) {
       await state.storage.delete(objKey(oid));
-      await args.env.REPO_BUCKET.delete(r2LooseKey(prefix, oid));
+      await env.REPO_BUCKET.delete(r2LooseKey(prefix, oid));
     }
   });
 }
@@ -277,40 +212,14 @@ export async function registerTestPack(args: {
   repoId: string;
   getStub: RepoDOStubFactory;
   packName: string;
-  objects: Array<{ type: "commit" | "tree" | "blob" | "tag"; payload: Uint8Array }>;
+  objects: CachedObject[];
 }): Promise<string> {
   const packBytes = await buildPack(args.objects);
-
-  let packKey = "";
-  await runDOWithRetry(args.getStub, async (_instance, state) => {
-    const prefix = doPrefix(state.id.toString());
-    const store = asTypedStorage<RepoStateSchema>(state.storage);
-    const db = getDb(state.storage);
-
-    packKey = r2PackKey(prefix, args.packName);
-    await args.env.REPO_BUCKET.put(packKey, packBytes);
-
-    const resolveResult = await indexTestPack(args.env, packKey, packBytes.byteLength);
-
-    const seq = (await store.get("nextPackSeq")) || 1;
-    await upsertPackCatalogRow(db, {
-      packKey,
-      kind: "receive",
-      state: "active",
-      tier: 0,
-      seqLo: seq,
-      seqHi: seq,
-      objectCount: resolveResult.objectCount,
-      packBytes: packBytes.byteLength,
-      idxBytes: resolveResult.idxBytes,
-      createdAt: Date.now(),
-      supersededBy: null,
-    });
-
-    const packsetVersion = ((await store.get("packsetVersion")) || 0) + 1;
-    await store.put("packsetVersion", packsetVersion);
-    await store.put("nextPackSeq", seq + 1);
+  const { packKeys } = await seedPackedRepoState({
+    env: args.env,
+    repoId: args.repoId,
+    getStub: args.getStub,
+    packs: [{ name: args.packName, packBytes }],
   });
-
-  return packKey;
+  return packKeys[0];
 }

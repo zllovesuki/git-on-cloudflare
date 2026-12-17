@@ -1,5 +1,6 @@
-import { readBlobStream, readPath } from "@/worker/git";
-import { isValidRef, isValidPath, OID_RE, getContentTypeFromName } from "@/shared/web";
+import { readBlobStream, resolvePath } from "@/worker/git";
+import { responseCacheControl } from "@/worker/cache";
+import { isHttpError, isValidRef, isValidPath, OID_RE, getContentTypeFromName } from "@/shared/web";
 import { isRequestPrivate, resolveUiRepoAccess } from "./helpers";
 import type { AppContext } from "../hono";
 
@@ -17,10 +18,6 @@ export async function handleRaw(c: AppContext<"/:owner/:repo/raw">) {
   const fileName = url.searchParams.get("name") || oid;
   const download = url.searchParams.get("download") === "1";
 
-  if (!oid) return new Response("Missing oid\n", { status: 400 });
-
-  // This route still avoids whole-pack buffering, but a packed blob may be
-  // materialized before the response body is streamed to the client.
   const streamResponse = await readBlobStream(env, route.doName, oid, cacheCtx);
   if (!streamResponse) return new Response("Not found\n", { status: 404 });
 
@@ -77,18 +74,22 @@ export async function handleRawPath(c: AppContext<"/:owner/:repo/rawpath">) {
 
   try {
     const repoId = route.doName;
-    const result = await readPath(env, repoId, ref, path, cacheCtx);
+    const result = await resolvePath(env, repoId, ref, path, cacheCtx);
     if (result.type !== "blob") return new Response("Not a blob\n", { status: 400 });
     const streamResponse = await readBlobStream(env, repoId, result.oid, cacheCtx);
     if (!streamResponse) return new Response("Not found\n", { status: 404 });
 
     const headers = new Headers(streamResponse.headers);
     headers.set("Content-Type", getContentTypeFromName(name));
-    if (isPrivate) headers.set("Cache-Control", "no-store");
+    // A branch or tag may move even though the resolved blob is immutable.
+    if (isPrivate || !OID_RE.test(ref)) {
+      headers.set("Cache-Control", responseCacheControl(cacheCtx));
+    }
     if (download) headers.set("Content-Disposition", `attachment; filename="${name}"`);
     else headers.set("Content-Disposition", `inline; filename="${name}"`);
     return new Response(streamResponse.body, { status: streamResponse.status, headers });
-  } catch {
+  } catch (error) {
+    if (isHttpError(error)) throw error;
     return new Response("Not found\n", { status: 404 });
   }
 }
