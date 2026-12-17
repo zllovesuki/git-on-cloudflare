@@ -45,12 +45,13 @@ export function buildOidSortedEntryIndices(
 export async function writeIdxV2(
   table: PackEntryTable,
   objectCount: number,
-  packChecksum: Uint8Array
+  packChecksum: Uint8Array,
+  // The indexer also needs this permutation for the logical refs sidecar.
+  sortedIndices: Uint32Array = buildOidSortedEntryIndices(table, objectCount)
 ): Promise<Uint8Array> {
   const N = objectCount;
 
-  // 1. Build sorted index by OID (raw 20-byte comparison).
-  const sortedIndices = buildOidSortedEntryIndices(table, N);
+  if (sortedIndices.length !== N) throw new Error("idx: mismatched sorted entry count");
 
   // 2. Count large offsets (>= 0x80000000).
   let largeCount = 0;

@@ -4,44 +4,11 @@
 export const FLUSH = "0000"; // flush-pkt
 export const DELIM = "0001"; // delim-pkt
 export const RESPONSE_END = "0002"; // response-end-pkt
+export const MAX_PKT_LINE_BYTES = 65_520; // includes the four length bytes
 
 function toHex4(n: number): string {
   // 4 hex digits, lowercase
   return n.toString(16).padStart(4, "0");
-}
-
-// Parse a single pkt-line section and return lines plus the offset after the terminating flush (0000).
-// If parsing fails, returns undefined.
-/**
- * Parses a section of pkt-line data until a flush packet.
- * @param buf - Buffer containing pkt-line data
- * @returns Object with parsed lines and offset after the section, or undefined if invalid
- */
-export function parsePktSection(buf: Uint8Array): { lines: string[]; offset: number } | undefined {
-  const td = new TextDecoder();
-  let off = 0;
-  const lines: string[] = [];
-  while (off + 4 <= buf.byteLength) {
-    const hdr = td.decode(buf.subarray(off, off + 4));
-    off += 4;
-    if (hdr === FLUSH) {
-      // finished section
-      return { lines, offset: off };
-    }
-    if (hdr === DELIM || hdr === RESPONSE_END) {
-      // For command sections in receive-pack we don't expect delim/response-end, treat as error
-      return undefined;
-    }
-    const len = parseInt(hdr, 16);
-    if (!Number.isFinite(len) || len < 4 || off + (len - 4) > buf.byteLength) {
-      return undefined;
-    }
-    const payLen = len - 4;
-    const payload = buf.subarray(off, off + payLen);
-    off += payLen;
-    lines.push(td.decode(payload).replace(/\r?\n$/, ""));
-  }
-  return undefined;
 }
 
 /**
@@ -53,6 +20,7 @@ export function parsePktSection(buf: Uint8Array): { lines: string[]; offset: num
 export function pktLine(s: string | Uint8Array): Uint8Array {
   const payload = typeof s === "string" ? new TextEncoder().encode(s) : s;
   const len = payload.byteLength + 4; // length includes the 4-byte header
+  if (len > MAX_PKT_LINE_BYTES) throw new RangeError("Git pkt-line exceeds maximum length");
   const header = new TextEncoder().encode(toHex4(len));
   const out = new Uint8Array(header.byteLength + payload.byteLength);
   out.set(header, 0);
@@ -102,9 +70,9 @@ export type PktItem =
   | { type: "delim" }
   | { type: "response-end" };
 
-// Decode a pkt-line framed buffer into items. Does not attempt to interpret lines.
 /**
- * Decodes a buffer containing pkt-line formatted data.
+ * Decode a complete buffer. A malformed tail invalidates the whole request
+ * so a prefix of the client's wants never becomes a valid fetch on its own.
  * Parses the stream into individual lines, flush, and delimiter packets.
  * @param buf - Buffer containing pkt-line data
  * @returns Array of decoded packets with type and content
@@ -129,9 +97,13 @@ export function decodePktLines(buf: Uint8Array): PktItem[] {
       continue;
     }
     const len = parseInt(hdr, 16);
-    if (!Number.isFinite(len) || len < 4 || off + (len - 4) > buf.byteLength) {
-      // Malformed; stop parsing to avoid infinite loop
-      break;
+    if (
+      !/^[0-9a-f]{4}$/i.test(hdr) ||
+      len < 4 ||
+      len > MAX_PKT_LINE_BYTES ||
+      off + (len - 4) > buf.byteLength
+    ) {
+      return [];
     }
     const payLen = len - 4;
     const payload = buf.subarray(off, off + payLen);
@@ -139,5 +111,5 @@ export function decodePktLines(buf: Uint8Array): PktItem[] {
     const text = td.decode(payload);
     out.push({ type: "line", text, raw: payload });
   }
-  return out;
+  return off === buf.byteLength ? out : [];
 }

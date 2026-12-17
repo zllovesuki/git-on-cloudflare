@@ -11,6 +11,12 @@ import { asBufferSource, createDigestStream } from "@/worker/common/webtypes";
  */
 export type GitObjectType = "blob" | "tree" | "commit" | "tag";
 
+export type EncodedGitObject = {
+  oid: string;
+  raw: Uint8Array;
+  zdata: Uint8Array;
+};
+
 const textEncoder = new TextEncoder();
 
 /**
@@ -108,7 +114,7 @@ export async function createGitObject(
 export async function encodeGitObject(
   type: GitObjectType,
   payload: Uint8Array
-): Promise<{ oid: string; raw: Uint8Array; zdata: Uint8Array }> {
+): Promise<EncodedGitObject> {
   const { oid, raw } = await createGitObject(type, payload);
   const zdata = await deflate(raw);
   return { oid, raw, zdata };

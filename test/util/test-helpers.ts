@@ -57,11 +57,10 @@ export function uniqueRepoId(prefix = "r"): string {
 
 // POST to git-receive-pack with the seeded push PAT auto-attached. The owner
 // and repo are parsed from the URL and matched against the auth registered
-// by `setupRepoForTests`. Tests that want to assert auth failures should
-// build the request themselves rather than going through this helper.
+// by `setupRepoForTests`. Pass an empty authHeader for an anonymous push.
 export async function postReceivePack(
   url: string,
-  body: Uint8Array,
+  body: Uint8Array | ReadableStream<Uint8Array>,
   options?: { authHeader?: string; signal?: AbortSignal }
 ): Promise<Response> {
   const headers: Record<string, string> = {
@@ -73,7 +72,7 @@ export async function postReceivePack(
   return await workerExports.default.fetch(url, {
     method: "POST",
     headers,
-    body: toRequestBody(body),
+    body: body instanceof Uint8Array ? toRequestBody(body) : body,
     signal: options?.signal,
   });
 }

@@ -1,7 +1,9 @@
-import { bytesToHex } from "@/worker/common";
+import { bytesToHex, createLogger } from "@/worker/common";
+import type { Limiter } from "@/worker/git/operations/limits";
+import { readR2Bytes } from "@/worker/git/stream";
 
 export type PackReadOptions = {
-  limiter?: { run<T>(label: string, fn: () => Promise<T>): Promise<T> };
+  limiter?: Limiter;
   countSubrequest?: (n?: number) => boolean | void;
   signal?: AbortSignal;
 };
@@ -24,16 +26,31 @@ export async function readPackRange(
   length: number,
   options?: PackReadOptions
 ): Promise<Uint8Array | undefined> {
-  if (options?.signal?.aborted) return undefined;
+  const signal = options?.signal;
+  if (signal?.aborted) return undefined;
 
   const run = async () => {
+    // A queued operation may have lost its client while waiting for a slot.
+    if (signal?.aborted) return undefined;
+    options?.countSubrequest?.();
     const obj = await env.REPO_BUCKET.get(key, { range: { offset, length } });
     if (!obj) return undefined;
-    return new Uint8Array(await obj.arrayBuffer());
+    try {
+      return await readR2Bytes(obj, signal, length);
+    } catch (error) {
+      if (!signal?.aborted) throw error;
+      createLogger(env.LOG_LEVEL, { service: "PackReader" }).debug("pack:range-aborted", {
+        packKey: key,
+        offset,
+        length,
+      });
+      // Callers translate a missing range and an aborted signal into their
+      // own cancellation outcome, including ResolveAbortedError.
+      return undefined;
+    }
   };
 
   if (options?.limiter) {
-    options.countSubrequest?.();
     return await options.limiter.run("r2:get-range", run);
   }
   return await run();
@@ -105,7 +122,7 @@ export function readPackHeaderExFromBuf(buf: Uint8Array, offset: number): PackHe
 
 /**
  * Returns the encoded byte length of an OFS_DELTA distance without allocating.
- * Use this in convergence loops where only the length matters.
+ * The layout pass needs only the length. Streaming encodes the bytes later.
  */
 export function ofsDeltaDistanceLength(rel: number): number {
   if (rel <= 0) return 1;
