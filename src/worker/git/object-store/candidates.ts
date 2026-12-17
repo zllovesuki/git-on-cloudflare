@@ -25,10 +25,6 @@ export type OidRun = {
   endIndex: number;
 };
 
-export type CandidateCollectionOptions = {
-  excludePackKey?: string;
-};
-
 function normalizeOidBytes(oid: string | Uint8Array): Uint8Array | undefined {
   if (typeof oid === "string") return oid.length === 40 ? hexToBytes(oid) : undefined;
   return oid.byteLength === 20 ? oid : undefined;
@@ -98,8 +94,7 @@ export function findOidRunInIdx(idx: IdxView, oid: string | Uint8Array): OidRun 
  */
 export function collectPackedObjectCandidates(
   sources: readonly IndexedPackSource[],
-  oid: string | Uint8Array,
-  options: CandidateCollectionOptions = {}
+  oid: string | Uint8Array
 ): PackedObjectCandidate[] {
   const oidBytes = normalizeOidBytes(oid);
   if (!oidBytes) return [];
@@ -108,7 +103,6 @@ export function collectPackedObjectCandidates(
   let oidHex: string | undefined;
   for (let packSlot = 0; packSlot < sources.length; packSlot++) {
     const source = sources[packSlot]!;
-    if (source.packKey === options.excludePackKey) continue;
 
     const run = findOidRunInIdx(source.idx, oidBytes);
     if (!run) continue;
@@ -129,15 +123,13 @@ export function collectPackedObjectCandidates(
  */
 export function findFirstPackedObjectCandidate(
   sources: readonly IndexedPackSource[],
-  oid: string | Uint8Array,
-  options: CandidateCollectionOptions = {}
+  oid: string | Uint8Array
 ): PackedObjectCandidate | undefined {
   const oidBytes = normalizeOidBytes(oid);
   if (!oidBytes) return undefined;
 
   for (let packSlot = 0; packSlot < sources.length; packSlot++) {
     const source = sources[packSlot]!;
-    if (source.packKey === options.excludePackKey) continue;
 
     const objectIndex = findOidIndexFromBytes(source.idx, oidBytes);
     if (objectIndex < 0) continue;

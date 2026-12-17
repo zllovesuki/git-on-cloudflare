@@ -29,18 +29,23 @@ describe("scanPack", () => {
     await env.REPO_BUCKET.put(packKey, packBytes);
     const head = await env.REPO_BUCKET.head(packKey);
 
+    let reads = 0;
     const result = await scanPack({
       env,
       packKey,
       packSize: head!.size,
       limiter: makeLimiter(),
-      countSubrequest: () => {},
+      countSubrequest: (n = 1) => {
+        reads += n;
+      },
       log,
     });
 
     expect(result.objectCount).toBe(3);
     expect(result.resolvedCount).toBe(3);
     expect(result.refDeltaCount).toBe(0);
+    expect(result.refBaseOids.byteLength).toBe(0);
+    expect(reads).toBe(1); // The trailer shares the first range.
 
     for (let i = 0; i < 3; i++) {
       expect(result.table.resolved[i]).toBe(1);
@@ -83,6 +88,35 @@ describe("scanPack", () => {
         log,
       })
     ).rejects.toThrow(/safe isolate limit/);
+  });
+
+  it("enforces the mixed-pack limit before allocating base OIDs even after a full object", async () => {
+    const payload = new TextEncoder().encode("base");
+    const prefix = await buildPack([
+      { type: "blob", payload },
+      {
+        type: "ref-delta",
+        baseOid: await computeOid("blob", payload),
+        delta: buildAppendOnlyDelta(payload, Uint8Array.of(97)),
+      },
+    ]);
+    // A plausible total size lets the scanner inspect the entry headers.
+    // The mixed limit must fire on the REF before it reaches the padding.
+    const bytes = new Uint8Array(250_001 * 9 + 32);
+    bytes.set(prefix);
+    new DataView(bytes.buffer).setUint32(8, 250_001);
+    const packKey = "test/scan-mixed-limit.pack";
+    await env.REPO_BUCKET.put(packKey, bytes);
+    await expect(
+      scanPack({
+        env,
+        packKey,
+        packSize: bytes.length,
+        limiter: makeLimiter(),
+        countSubrequest: () => {},
+        log,
+      })
+    ).rejects.toThrow(/REF_DELTA.*250000/);
   });
 
   it("handles packs when 1-byte range reads split the zlib header and trailer", async () => {

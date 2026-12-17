@@ -4,6 +4,17 @@ import { InflateCursor } from "../inflateCursor";
 import type { PackEntryTable, ResolveOptions } from "../types";
 import { throwIfAborted } from "./errors";
 
+// A replay follows arbitrary base offsets. Align its reads so nearby entries
+// can share a page even when the next lookup moves backwards.
+const REPLAY_PAGE_BYTES = 64 * 1024;
+
+/** Compressed OFS bases, kept only through the last descendant's pack offset. */
+export type OfsReplay = {
+  peakBytes: number;
+  lastUse: Uint32Array;
+  entries: Array<Uint8Array | undefined>;
+};
+
 export class SequentialReader {
   private buf: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
   private bufAbsStart = 0;
@@ -15,6 +26,11 @@ export class SequentialReader {
   private countSub: ResolveOptions["countSubrequest"];
   private log: ResolveOptions["log"];
   private signal?: AbortSignal;
+  private replay?: {
+    forward: SequentialReader;
+    pages: Map<number, Uint8Array>;
+    maxPages: number;
+  };
 
   constructor(
     env: Env,
@@ -24,7 +40,8 @@ export class SequentialReader {
     limiter: ResolveOptions["limiter"],
     countSub: ResolveOptions["countSubrequest"],
     log: ResolveOptions["log"],
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    readonly ofsReplay?: OfsReplay
   ) {
     this.env = env;
     this.packKey = packKey;
@@ -36,8 +53,35 @@ export class SequentialReader {
     this.signal = signal;
   }
 
+  /**
+   * Divide the replay budget among aligned pages.
+   * The forward reader keeps its full window for the main pass. Borrow it
+   * when possible without changing its position or retaining an old window.
+   */
+  createReplayReader(budget = this.chunkSize): SequentialReader {
+    const pageSize = Math.min(this.chunkSize, REPLAY_PAGE_BYTES);
+    const reader = new SequentialReader(
+      this.env,
+      this.packKey,
+      this.packSize,
+      pageSize,
+      this.limiter,
+      this.countSub,
+      this.log,
+      this.signal
+    );
+    reader.replay = { forward: this, pages: new Map(), maxPages: Math.floor(budget / pageSize) };
+    return reader;
+  }
+
   throwIfAborted(stage: string): void {
     throwIfAborted(this.signal, this.log, stage);
+  }
+
+  // Only the forward pass captures entries. Rebuilding an evicted base must
+  // never replace its saved bytes or displace the forward reader's window.
+  getReplayEntry(index: number): Uint8Array | undefined {
+    return this.replay?.forward.ofsReplay?.entries[index];
   }
 
   /**
@@ -94,6 +138,14 @@ export class SequentialReader {
     this.throwIfAborted("reader:read-window");
     if (maxLength <= 0 || offset >= this.packSize) return new Uint8Array(0);
 
+    const forward = this.replay?.forward;
+    if (forward) {
+      const start = offset - forward.bufAbsStart;
+      if (start >= 0 && start < forward.buf.length) {
+        return forward.buf.subarray(start, start + maxLength);
+      }
+    }
+
     const bufEnd = this.bufAbsStart + this.buf.length;
     if (!(offset >= this.bufAbsStart && offset < bufEnd)) {
       await this.preload(offset);
@@ -118,9 +170,25 @@ export class SequentialReader {
     return this.buf.subarray(localStart, localStart + localLength);
   }
 
-  /** Preload a large sequential chunk starting at the given offset. */
+  /** Load the forward window or refresh the most recently used replay page. */
   async preload(offset: number): Promise<void> {
     this.throwIfAborted("reader:preload");
+    if (this.replay) {
+      const { pages, maxPages } = this.replay;
+      offset -= offset % this.chunkSize;
+      const hit = pages.get(offset);
+      if (hit) {
+        pages.delete(offset);
+        pages.set(offset, hit);
+        this.buf = hit;
+        this.bufAbsStart = offset;
+        return;
+      }
+      if (pages.size >= maxPages) {
+        const oldest = pages.keys().next();
+        if (!oldest.done) pages.delete(oldest.value);
+      }
+    }
     const bytesLeft = this.packSize - offset;
     if (bytesLeft <= 0) return;
     const readLen = Math.min(this.chunkSize, bytesLeft);
@@ -135,6 +203,7 @@ export class SequentialReader {
     }
     this.buf = chunk;
     this.bufAbsStart = offset;
+    this.replay?.pages.set(offset, chunk);
   }
 }
 
@@ -146,6 +215,12 @@ export async function inflateFromReader(
 ): Promise<Uint8Array> {
   reader.throwIfAborted("reader:inflate-entry");
   const payloadStart = table.offsets[index] + table.headerLens[index];
+  const replay = reader.getReplayEntry(index);
+  // Keep exactly the zlib bytes, including its wrapper. Retaining a borrowed
+  // subarray would pin a complete read window for even the smallest base.
+  const capture = reader.ofsReplay?.lastUse[index]
+    ? new Uint8Array(table.spanEnds[index] - payloadStart)
+    : undefined;
   const cursor = new InflateCursor();
   let nextOffset = payloadStart;
   let firstPush = true;
@@ -158,7 +233,9 @@ export async function inflateFromReader(
     }
 
     const minBytes = firstPush ? 2 : 1;
-    let window = await reader.readWindow(nextOffset, bytesLeft);
+    let window = replay
+      ? replay.subarray(nextOffset - payloadStart)
+      : await reader.readWindow(nextOffset, bytesLeft);
     if (window.length < minBytes) {
       // A chunk size of 1 is valid in tests and can split the zlib wrapper at
       // arbitrary boundaries. Stitch just the minimum prefix needed for the
@@ -178,6 +255,7 @@ export async function inflateFromReader(
     if (consumed <= 0 && !cursor.finished) {
       throw new Error(`resolve: inflate stalled at offset ${nextOffset}`);
     }
+    capture?.set(window.subarray(0, consumed), nextOffset - payloadStart);
     nextOffset += consumed;
   }
 
@@ -186,5 +264,6 @@ export async function inflateFromReader(
       `resolve: inflate span mismatch at offset ${table.offsets[index]} (expected end ${table.spanEnds[index]}, got ${nextOffset})`
     );
   }
+  if (capture && reader.ofsReplay) reader.ofsReplay.entries[index] = capture;
   return cursor.output;
 }

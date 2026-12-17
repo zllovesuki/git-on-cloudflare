@@ -12,6 +12,7 @@ import { bytesToHex } from "@/worker/common/hex";
 import { createDigestStream } from "@/worker/common/webtypes";
 import { computeOidBytes } from "@/worker/git/core/objects";
 import { readPackRange } from "@/worker/git/pack/packMeta";
+import { readDeltaHeader } from "@/worker/git/object-store/delta";
 import { typeCodeToObjectType } from "@/worker/git/object-store/support";
 import { PackRefsBuilder } from "@/worker/git/pack/refIndex";
 
@@ -31,10 +32,12 @@ const MIN_PACK_BYTES = PACK_HEADER_BYTES + PACK_TRAILER_BYTES;
 // Delta entries are always larger than this, so using the constant as a
 // lower bound can only reject impossible object counts, never valid packs.
 const MIN_PACKED_ENTRY_BYTES = 9;
-// The scanner stores one typed-array row per object. Keep a hard ceiling so a
-// malformed pack header cannot force unbounded metadata allocation in the
-// shared worker isolate before any object bytes are validated.
-const MAX_INDEXABLE_OBJECT_COUNT = 250_000;
+// Bound fixed metadata before trusting the header. The entry and edge span
+// tables cost 45 + 8 bytes/row. With no REF_DELTA, 300k rows use 15.9 MB,
+// leaving room for replay metadata within the former 18.25 MB scanner budget.
+// Mixed packs also need a 20-byte base name per row and a waiting queue.
+const MAX_INDEXABLE_OBJECT_COUNT = 300_000;
+const MAX_MIXED_OBJECT_COUNT = 250_000;
 const MAX_PACK_OFFSET = 0xffffffff;
 const MAX_PACK_OBJECT_SIZE = 0xffffffff;
 const SCAN_PROGRESS_STEPS = 20;
@@ -55,33 +58,6 @@ function emitScanProgress(
 
 function isReservedPackType(type: number): boolean {
   return type === 0 || type === 5;
-}
-
-function readDeltaSizeVarint(
-  data: Uint8Array,
-  pos: number,
-  fieldName: string
-): { value: number; nextPos: number } {
-  let value = 0;
-  let factor = 1;
-  let cursor = pos;
-
-  while (cursor < data.length) {
-    const b = data[cursor++];
-    value += (b & 0x7f) * factor;
-    if (value > MAX_PACK_OBJECT_SIZE) {
-      throw new Error(`scan: ${fieldName} exceeds supported 32-bit size range`);
-    }
-    if (!(b & 0x80)) {
-      return { value, nextPos: cursor };
-    }
-    if (factor > Number.MAX_SAFE_INTEGER / 128) {
-      throw new Error(`scan: ${fieldName} is too large to decode safely`);
-    }
-    factor *= 128;
-  }
-
-  throw new Error(`scan: truncated ${fieldName} header`);
 }
 
 // ---------------------------------------------------------------------------
@@ -164,17 +140,6 @@ function parseEntryHeader(
   }
 
   return { type, size, headerLen: sizeVarLen };
-}
-
-/**
- * Read the base_size and result_size varints from the start of a delta
- * instruction stream. These are the first two varints in the inflated delta
- * payload (before any copy/insert opcodes).
- */
-function readDeltaResultSize(data: Uint8Array): number {
-  const baseSize = readDeltaSizeVarint(data, 0, "delta base-size");
-  const resultSize = readDeltaSizeVarint(data, baseSize.nextPos, "delta result-size");
-  return resultSize.value;
 }
 
 function validatePackObjectCount(packSize: number, objectCount: number): void {
@@ -287,7 +252,7 @@ class BufferedPackReader {
 // ---------------------------------------------------------------------------
 
 export async function scanPack(opts: IndexerOptions): Promise<ScanResult> {
-  const { env, packKey, packSize, log } = opts;
+  const { packKey, packSize, log } = opts;
   if (!Number.isSafeInteger(packSize) || packSize < MIN_PACK_BYTES) {
     throw new Error(`scan: pack size ${packSize} is smaller than the minimum valid pack size`);
   }
@@ -321,7 +286,7 @@ export async function scanPack(opts: IndexerOptions): Promise<ScanResult> {
   // ---- 2. Allocate entry table ----
   const table = allocateEntryTable(objectCount);
   const refsBuilder = new PackRefsBuilder(objectCount);
-  const refBaseOids: RefBaseOids = new Uint8Array(objectCount * 20);
+  let refBaseOids: RefBaseOids = new Uint8Array(0);
   let refDeltaCount = 0;
   let resolvedCount = 0;
 
@@ -360,6 +325,16 @@ export async function scanPack(opts: IndexerOptions): Promise<ScanResult> {
       table.ofsBaseOffsets[i] = entryStart - header.baseRel;
     }
     if (header.type === 7 && header.baseOidBytes) {
+      // A REF_DELTA can appear anywhere, even as the very last entry. Check
+      // the mixed limit before allocating its table, irrespective of order.
+      if (!refDeltaCount) {
+        if (objectCount > MAX_MIXED_OBJECT_COUNT) {
+          throw new Error(
+            `scan: REF_DELTA pack object count ${objectCount} exceeds safe isolate limit ${MAX_MIXED_OBJECT_COUNT}`
+          );
+        }
+        refBaseOids = new Uint8Array(objectCount * 20);
+      }
       refBaseOids.set(header.baseOidBytes, i * 20);
       refDeltaCount++;
     }
@@ -437,7 +412,7 @@ export async function scanPack(opts: IndexerOptions): Promise<ScanResult> {
       // Pack headers store the size of the inflated delta *program*, not the
       // final post-apply object size. The apply step needs the latter, so we
       // read the delta's declared result size here and stash it for resolve().
-      const resultSize = readDeltaResultSize(inflator.capturedOutput);
+      const { resultSize } = readDeltaHeader(inflator.capturedOutput);
       table.decompressedSizes[i] = resultSize;
       table.resolved[i] = 0;
     }
@@ -466,13 +441,12 @@ export async function scanPack(opts: IndexerOptions): Promise<ScanResult> {
   await digestWriter.close();
   const computedHash = new Uint8Array(await digestStream.digest);
 
-  // Read the trailing 20 bytes.
-  const trailer = await readPackRange(env, packKey, trailingOffset, PACK_TRAILER_BYTES, {
-    limiter: opts.limiter,
-    countSubrequest: opts.countSubrequest,
-    signal: opts.signal,
-  });
-  if (!trailer || trailer.length !== PACK_TRAILER_BYTES) {
+  // The last read normally includes the trailer. If it straddles windows,
+  // reuse the same reader so the checksum costs no redundant range GET.
+  opts.signal?.throwIfAborted();
+  await reader.ensure(PACK_TRAILER_BYTES);
+  const trailer = reader.consume(PACK_TRAILER_BYTES);
+  if (trailer.length !== PACK_TRAILER_BYTES) {
     throw new Error("scan: failed to read pack trailer checksum");
   }
 
@@ -497,7 +471,7 @@ export async function scanPack(opts: IndexerOptions): Promise<ScanResult> {
     refDeltaCount,
     resolvedCount,
     objectCount,
-    packChecksum: trailer,
+    packChecksum: computedHash,
     refsBuilder,
   };
 }

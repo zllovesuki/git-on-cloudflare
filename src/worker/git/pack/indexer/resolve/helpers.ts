@@ -24,8 +24,6 @@ interface ResolveDeltaEntryArgs {
   deltaReader: SequentialReader;
   baseReader: SequentialReader;
   baseIndex: Int32Array;
-  resolvedTypeCodes: Uint8Array;
-  isBase: Uint8Array;
   deadlines: Uint32Array;
   refLookup: RefBaseLookup | null;
   dependencyQueue?: InPackDependencyQueue;
@@ -44,7 +42,18 @@ export async function resolveDeltaEntry(args: ResolveDeltaEntryArgs): Promise<vo
     throw new Error(`resolve: base entry ${bi} is not ready for ${args.index}`);
   }
 
-  if (tryResolveRefsOnlyBlobDelta(args, bi)) return;
+  // Backfill already has the final OID. A blob has no logical edges, so its
+  // descendants can inherit its type without materializing the delta chain.
+  if (
+    args.resolveOpts.existingIdxView &&
+    typeCodeToObjectType(args.table.objectTypes[bi]) === "blob"
+  ) {
+    args.table.resolved[args.index] = 1;
+    args.table.objectTypes[args.index] = args.table.objectTypes[bi];
+    args.resolveOpts.scanResult.refsBuilder?.recordBlob(args.index);
+    promoteDependents(args);
+    return;
+  }
 
   const base = await getBasePayload(
     args.resolveOpts,
@@ -68,16 +77,22 @@ export async function resolveDeltaEntry(args: ResolveDeltaEntryArgs): Promise<vo
   } else {
     storeOid(args.table, args.index, await computeOidBytes(base.type, result));
   }
-  args.resolvedTypeCodes[args.index] = objTypeCode(base.type);
-  args.table.objectTypes[args.index] = args.resolvedTypeCodes[args.index];
+  args.table.objectTypes[args.index] = objTypeCode(base.type);
   args.resolveOpts.scanResult.refsBuilder?.recordObject(args.index, base.type, result);
+  // A waiting REF_DELTA can establish this entry's first deadline.
+  promoteDependents(args);
+  if (args.deadlines[args.index]) {
+    args.lru.set(args.index, { type: base.type, payload: result });
+  }
+}
+
+function promoteDependents(args: ResolveDeltaEntryArgs): void {
   if (args.refLookup) {
     promoteWaitingRefDeltas(
       args.refLookup,
       args.index,
       args.table,
       args.baseIndex,
-      args.isBase,
       args.deadlines,
       args.readyDeferred,
       args.deferredQueued
@@ -96,45 +111,4 @@ export async function resolveDeltaEntry(args: ResolveDeltaEntryArgs): Promise<vo
       args.baseIndex
     );
   }
-  if (args.isBase[args.index]) {
-    args.lru.set(args.index, { type: base.type, payload: result });
-  }
-}
-
-function tryResolveRefsOnlyBlobDelta(args: ResolveDeltaEntryArgs, baseIndex: number): boolean {
-  if (!args.resolveOpts.existingIdxView) return false;
-
-  const baseType = typeCodeToObjectType(args.resolvedTypeCodes[baseIndex]);
-  if (baseType !== "blob") return false;
-
-  // `.idx` already carries the final OID for refs-only backfill, and blob
-  // objects have no logical closure edges. Avoid inflating and applying blob
-  // delta chains just to record an empty ref list.
-  args.table.resolved[args.index] = 1;
-  args.resolvedTypeCodes[args.index] = args.resolvedTypeCodes[baseIndex];
-  args.table.objectTypes[args.index] = args.resolvedTypeCodes[args.index];
-  args.resolveOpts.scanResult.refsBuilder?.recordBlob(args.index);
-  if (args.refLookup) {
-    promoteWaitingRefDeltas(
-      args.refLookup,
-      args.index,
-      args.table,
-      args.baseIndex,
-      args.isBase,
-      args.deadlines,
-      args.readyDeferred,
-      args.deferredQueued
-    );
-  }
-  if (args.dependencyQueue && args.readyDeferred && args.deferredQueued) {
-    promoteReadyInPackDependents(
-      args.dependencyQueue,
-      args.index,
-      args.readyDeferred,
-      args.deferredQueued,
-      args.table,
-      args.baseIndex
-    );
-  }
-  return true;
 }

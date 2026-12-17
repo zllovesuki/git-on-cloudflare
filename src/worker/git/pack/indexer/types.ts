@@ -6,11 +6,13 @@
  * are materialized lazily when needed.
  */
 
-import type { CacheContext } from "@/worker/cache";
+import type { CacheContext, MemoContext } from "@/worker/cache";
 import type { Logger } from "@/worker/common/logger";
 import type { IdxView, PackCatalogRow } from "@/worker/git/object-store/types";
 import type { Limiter } from "@/worker/git/operations/limits";
+import type { ReceiveCommand, ReceiveStatus } from "@/worker/git/operations/validation";
 import type { PackRefsBuilder } from "@/worker/git/pack/refIndex";
+import type { ExternalBaseCache } from "./resolve/externalBase";
 
 // ---------------------------------------------------------------------------
 // Entry table – struct-of-arrays backed by typed arrays
@@ -58,7 +60,8 @@ export interface PackEntryTable {
 }
 
 /**
- * Raw 20-byte REF_DELTA base OIDs stored in entry order.
+ * Raw 20-byte REF_DELTA base OIDs stored in entry order. Empty when the
+ * pack has no REF_DELTA entries.
  *
  * Only entries whose type is REF_DELTA read meaningful bytes from this buffer.
  * The flat layout avoids a sparse Map allocation per delta entry.
@@ -152,7 +155,9 @@ export interface ResolveOptions extends IndexerOptions {
   scanResult: ScanResult;
   /** Active pack catalog snapshot for external (thin-pack) base resolution. */
   activeCatalog?: PackCatalogRow[];
-  cacheCtx?: CacheContext;
+  cacheCtx?: MemoContext;
+  /** Lazily populated during one resolve pass over the active catalog. */
+  externalBases?: ExternalBaseCache;
   /** Repository identifier used by the object store. */
   repoId: string;
   /** Hard byte budget for the base-payload LRU cache (default 32 MiB). */
@@ -169,6 +174,7 @@ export interface ResolveOptions extends IndexerOptions {
 export interface ConnectivityCheckOptions {
   env: Env;
   repoId: string;
+  signal?: AbortSignal;
   /** Full R2 key of the newly indexed .pack. */
   newPackKey: string;
   /** Pre-built IdxView for the new pack (avoids an extra R2 read). */
@@ -177,8 +183,8 @@ export interface ConnectivityCheckOptions {
   newPackSize: number;
   /** Active pack catalog snapshot (existing packs). */
   activeCatalog: PackCatalogRow[];
-  commands: { oldOid: string; newOid: string; ref: string }[];
-  statuses: { ref: string; ok: boolean; msg?: string }[];
+  commands: ReceiveCommand[];
+  statuses: ReceiveStatus[];
   log: Logger;
   cacheCtx: CacheContext;
 }

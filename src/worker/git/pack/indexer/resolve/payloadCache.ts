@@ -1,4 +1,5 @@
-import type { GitObjectType } from "@/worker/git/core/objects";
+import { objTypeCode, type GitObjectType } from "@/worker/git/core/objects";
+import { typeCodeToObjectType } from "@/worker/git/object-store/support";
 
 const LIST_END = -1;
 
@@ -7,50 +8,21 @@ export interface CacheEntry {
   payload: Uint8Array;
 }
 
-function encodeType(type: GitObjectType): number {
-  switch (type) {
-    case "commit":
-      return 1;
-    case "tree":
-      return 2;
-    case "blob":
-      return 3;
-    case "tag":
-      return 4;
-  }
-}
-
-function decodeType(typeCode: number): GitObjectType {
-  switch (typeCode) {
-    case 1:
-      return "commit";
-    case 2:
-      return "tree";
-    case 3:
-      return "blob";
-    case 4:
-      return "tag";
-    default:
-      throw new Error(`payload-cache: unknown object type code ${typeCode}`);
-  }
-}
-
 export class PayloadLRU {
   private payloads: Array<Uint8Array | undefined>;
   private typeCodes: Uint8Array;
-  private present: Uint8Array;
   private prev: Int32Array;
   private next: Int32Array;
   private totalBytes = 0;
   private budget: number;
-  private cachedEntries = 0;
   private head = LIST_END;
   private tail = LIST_END;
 
   /**
    * Lifecycle-aware eviction: each base has a "last needed at" offset — the
-   * maximum pack offset of any delta that depends on it. Once the current
-   * processing offset passes this value, the base is safe to evict.
+   * maximum offset of its known direct users in an OFS pack. A mixed pack
+   * also propagates deadlines through chains to allow for deferred work.
+   * Eviction is always recoverable by replaying the compressed entries.
    *
    * The cache is indexed by pack entry number instead of a Map so V8 does not
    * pay per-entry hash/object overhead on large delta-heavy packs.
@@ -62,7 +34,6 @@ export class PayloadLRU {
     this.budget = budget;
     this.payloads = new Array<Uint8Array | undefined>(capacity);
     this.typeCodes = new Uint8Array(capacity);
-    this.present = new Uint8Array(capacity);
     this.prev = new Int32Array(capacity).fill(LIST_END);
     this.next = new Int32Array(capacity).fill(LIST_END);
   }
@@ -78,28 +49,26 @@ export class PayloadLRU {
   }
 
   get(index: number): CacheEntry | undefined {
-    if (!this.present[index]) return undefined;
     const payload = this.payloads[index];
     if (!payload) return undefined;
+    const type = typeCodeToObjectType(this.typeCodes[index]);
+    if (!type) throw new Error(`payload-cache: unknown object type code ${this.typeCodes[index]}`);
     this.touch(index);
-    return {
-      type: decodeType(this.typeCodes[index]),
-      payload,
-    };
+    return { type, payload };
   }
 
   set(index: number, entry: CacheEntry): void {
-    if (this.present[index]) {
-      this.remove(index);
-    }
+    this.remove(index);
     if (entry.payload.length > this.budget) {
       return;
     }
 
-    this.payloads[index] = entry.payload;
-    this.typeCodes[index] = encodeType(entry.type);
-    this.present[index] = 1;
-    this.cachedEntries++;
+    // Pako can return a small view over a 64 KiB output buffer. Retaining
+    // the view would pin the entire allocation while charging just its slice.
+    const payload = entry.payload;
+    this.payloads[index] =
+      payload.byteLength === payload.buffer.byteLength ? payload : new Uint8Array(payload);
+    this.typeCodes[index] = objTypeCode(entry.type);
     this.totalBytes += entry.payload.length;
     this.appendTail(index);
     this.evict();
@@ -140,16 +109,12 @@ export class PayloadLRU {
   }
 
   private remove(index: number): void {
-    if (!this.present[index]) return;
     const payload = this.payloads[index];
+    if (!payload) return;
     this.detach(index);
-    this.present[index] = 0;
     this.payloads[index] = undefined;
     this.typeCodes[index] = 0;
-    this.cachedEntries--;
-    if (payload) {
-      this.totalBytes -= payload.length;
-    }
+    this.totalBytes -= payload.length;
   }
 
   private findEvictionCandidate(): number {
@@ -168,7 +133,7 @@ export class PayloadLRU {
   }
 
   private evict(): void {
-    while (this.totalBytes > this.budget && this.cachedEntries > 1) {
+    while (this.totalBytes > this.budget) {
       const candidate = this.findEvictionCandidate();
       if (candidate === LIST_END) break;
       this.remove(candidate);

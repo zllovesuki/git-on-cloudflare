@@ -18,11 +18,9 @@ interface DrainReadyDeferredQueueArgs {
   table: PackEntryTable;
   lru: PayloadLRU;
   reader: SequentialReader;
-  resolvedTypeCodes: Uint8Array;
   refLookup: RefBaseLookup | null;
   dependencyQueue?: InPackDependencyQueue;
   baseIndex: Int32Array;
-  isBase: Uint8Array;
   deadlines: Uint32Array;
 }
 
@@ -48,8 +46,6 @@ export async function drainReadyDeferredQueue(args: DrainReadyDeferredQueueArgs)
       deltaReader: args.reader,
       baseReader: args.reader,
       baseIndex: args.baseIndex,
-      resolvedTypeCodes: args.resolvedTypeCodes,
-      isBase: args.isBase,
       deadlines: args.deadlines,
       refLookup: args.refLookup,
       dependencyQueue: args.dependencyQueue,

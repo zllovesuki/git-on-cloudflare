@@ -16,6 +16,7 @@ import {
   resolveDeltasAndWriteIdx,
 } from "@/worker/git/pack/indexer";
 import { computeOid } from "@/worker/git/core/objects";
+import { concatChunks } from "@/worker/git/core/pktline";
 import { bytesToHex } from "@/worker/common/hex";
 import { DEFAULT_SUBREQUEST_BUDGET } from "@/worker/git/operations/limits";
 import { getOidHexAt, parseIdxView } from "@/worker/git/object-store";
@@ -35,6 +36,53 @@ async function expectResolveAborted(promise: Promise<unknown>): Promise<void> {
 }
 
 describe("resolveDeltasAndWriteIdx OFS_DELTA", () => {
+  it("reuses the forward window and aligned replay pages within the second reader's budget", async () => {
+    const page = 64 * 1024;
+    const bytes = new Uint8Array(5 * page + 3);
+    for (let index = 0; index < bytes.length; index++) bytes[index] = index % 251;
+    const key = `test/${uniqueRepoId("replay")}.pack`;
+    await env.REPO_BUCKET.put(key, bytes);
+    const counter = { count: 0 };
+    const main = new SequentialReader(
+      env,
+      key,
+      bytes.length,
+      2 * page,
+      makeLimiter(),
+      makeCountSubrequest(counter),
+      log
+    );
+    const replay = main.createReplayReader();
+    await main.preload(3 * page);
+    expect(await replay.readWindow(4 * page, 2)).toEqual(bytes.slice(4 * page, 4 * page + 2));
+    expect(counter.count).toBe(1);
+
+    // Two unrelated bases, then a backwards seek inside the first page.
+    for (const offset of [123, page + 99, 20, page - 1]) {
+      expect(await replay.readWindow(offset, 1)).toEqual(bytes.slice(offset, offset + 1));
+    }
+    expect(counter.count).toBe(3);
+    // The short final page takes the least recently used page's slot.
+    expect(await replay.readWindow(5 * page, 8)).toEqual(bytes.slice(5 * page));
+    expect(await replay.readWindow(42, 1)).toEqual(bytes.slice(42, 43));
+    expect(counter.count).toBe(4);
+    expect(await replay.readWindow(page + 1, 1)).toEqual(bytes.slice(page + 1, page + 2));
+    expect(counter.count).toBe(5);
+    // A zlib header can straddle a page even when both payloads are tiny.
+    expect(await replay.readRange(page - 1, 2)).toEqual(bytes.slice(page - 1, page + 1));
+    expect(await main.readWindow(3 * page, 1)).toEqual(bytes.slice(3 * page, 3 * page + 1));
+  });
+
+  it("keeps only the bytes charged to the decompressed payload cache", () => {
+    const cache = new PayloadLRU(10, 2);
+    const payload = new Uint8Array(65536).subarray(10, 17);
+    payload.fill(31);
+    cache.set(0, { type: "tree", payload });
+    const stored = cache.get(0);
+    expect(stored?.payload).toEqual(payload);
+    expect(stored?.payload.buffer.byteLength).toBe(payload.length);
+  });
+
   it("resolves OFS_DELTA and writes valid idx", async () => {
     const baseBlobPayload = new TextEncoder().encode("base content here\n");
     const suffix = new TextEncoder().encode("appended text\n");
@@ -133,6 +181,89 @@ describe("resolveDeltasAndWriteIdx OFS_DELTA", () => {
     );
 
     expect(await env.REPO_BUCKET.get(packIndexKey(packKey))).toBeNull();
+  });
+
+  it("replays interleaved OFS chains within the peak live span budget", async () => {
+    const first = new Uint8Array(8192).fill(1);
+    const second = new Uint8Array(8192).fill(2);
+    const third = new Uint8Array(8192).fill(3);
+    const fourth = new Uint8Array(8192).fill(4);
+    const x = Uint8Array.of(120);
+    const y = Uint8Array.of(121);
+    const middle = concatChunks([first, x]);
+    const pack = await buildPack([
+      { type: "blob", payload: first },
+      { type: "ofs-delta", baseIndex: 0, delta: buildAppendOnlyDelta(first, x) },
+      { type: "blob", payload: second },
+      { type: "ofs-delta", baseIndex: 1, delta: buildAppendOnlyDelta(middle, x) },
+      { type: "ofs-delta", baseIndex: 2, delta: buildAppendOnlyDelta(second, x) },
+      // The first root's direct child has long since consumed it. Replaying
+      // the middle delta for its last child still needs both compressed spans.
+      { type: "ofs-delta", baseIndex: 1, delta: buildAppendOnlyDelta(middle, y) },
+      // These two roots fit only after the previous chains have expired.
+      { type: "blob", payload: third },
+      { type: "blob", payload: fourth },
+      { type: "ofs-delta", baseIndex: 6, delta: buildAppendOnlyDelta(third, x) },
+      { type: "ofs-delta", baseIndex: 7, delta: buildAppendOnlyDelta(fourth, y) },
+    ]);
+    const expected = await computeOid("blob", concatChunks([middle, y]));
+    const repoId = uniqueRepoId("ofs-replay");
+
+    async function indexWithBudget(lruBudget: number) {
+      const packKey = `test/${repoId}/${lruBudget}.pack`;
+      await env.REPO_BUCKET.put(packKey, pack);
+      const options = { env, packKey, packSize: pack.length, log, countSubrequest: () => {} };
+      const scanResult = await scanPack({ ...options, limiter: makeLimiter() });
+      const labels: string[] = [];
+      const { idxView } = await resolveDeltasAndWriteIdx({
+        ...options,
+        repoId,
+        scanResult,
+        lruBudget,
+        limiter: makeTracingLimiter(labels),
+        // Split the first zlib header and make every saved span cross windows.
+        chunkSize: scanResult.table.headerLens[0] + 1,
+      });
+      expect(bytesToHex(scanResult.table.oids.subarray(5 * 20, 6 * 20))).toBe(expected);
+      return {
+        reads: labels.filter((label) => label === "r2:get-range").length,
+        checksum: idxView.idxChecksum,
+      };
+    }
+
+    const expanded = await indexWithBudget(64 * 1024);
+    // 160 bytes fit the live compressed spans and no expanded base. With
+    // just one byte the resolver must fall back to ordinary replay reads.
+    const compressed = await indexWithBudget(160);
+    const fallback = await indexWithBudget(1);
+    expect(compressed).toEqual(expanded);
+    expect(fallback.checksum).toEqual(expanded.checksum);
+    expect(fallback.reads).toBeGreaterThan(expanded.reads);
+  });
+
+  it("rejects a zero-distance OFS reference before planning replay", async () => {
+    const base = new Uint8Array(1024);
+    const suffix = Uint8Array.of(1);
+    const pack = await buildPack([
+      { type: "blob", payload: base },
+      { type: "ofs-delta", baseIndex: 0, delta: buildAppendOnlyDelta(base, suffix) },
+    ]);
+    const repoId = uniqueRepoId("ofs-self");
+    const packKey = `test/${repoId}/self.pack`;
+    await env.REPO_BUCKET.put(packKey, pack);
+    const options = {
+      env,
+      packKey,
+      packSize: pack.length,
+      limiter: makeLimiter(),
+      log,
+      countSubrequest: () => {},
+    };
+    const scanResult = await scanPack(options);
+    scanResult.table.ofsBaseOffsets[1] = scanResult.table.offsets[1];
+    await expect(
+      resolveDeltasAndWriteIdx({ ...options, scanResult, repoId, chunkSize: 4, lruBudget: 16 })
+    ).rejects.toThrow(/OFS_DELTA base is not ready/);
   });
 
   it("re-materializes evicted bases when the LRU budget is tiny", async () => {

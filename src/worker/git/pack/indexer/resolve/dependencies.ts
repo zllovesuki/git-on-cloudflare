@@ -3,14 +3,12 @@ import type { PackEntryTable } from "../types";
 export interface InPackDependencyQueue {
   waitHeadByBase: Int32Array;
   nextWaitByEntry: Int32Array;
-  registeredBaseByEntry: Int32Array;
 }
 
 export function createInPackDependencyQueue(objectCount: number): InPackDependencyQueue {
   return {
     waitHeadByBase: new Int32Array(objectCount).fill(-1),
     nextWaitByEntry: new Int32Array(objectCount).fill(-1),
-    registeredBaseByEntry: new Int32Array(objectCount).fill(-1),
   };
 }
 
@@ -31,19 +29,11 @@ export function extendDeadlineChain(
 
 export function registerInPackDependency(
   queue: InPackDependencyQueue,
-  baseIndexArr: Int32Array,
+  baseIndex: number,
   entryIndex: number
 ): void {
-  const baseIndex = baseIndexArr[entryIndex];
-  if (baseIndex < 0) return;
-  if (queue.registeredBaseByEntry[entryIndex] === baseIndex) return;
-
-  // Every delta has exactly one in-pack base edge once `baseIndexArr` is set.
-  // Recording that edge lets the resolver wake dependents in O(children) when
-  // a late base finally resolves instead of rescanning the whole deferred set.
   queue.nextWaitByEntry[entryIndex] = queue.waitHeadByBase[baseIndex];
   queue.waitHeadByBase[baseIndex] = entryIndex;
-  queue.registeredBaseByEntry[entryIndex] = baseIndex;
 }
 
 export function enqueueReadyDeferred(
@@ -75,7 +65,6 @@ export function promoteReadyInPackDependents(
   while (waitingEntry >= 0) {
     const nextWaitingEntry = queue.nextWaitByEntry[waitingEntry];
     queue.nextWaitByEntry[waitingEntry] = -1;
-    queue.registeredBaseByEntry[waitingEntry] = -1;
     enqueueReadyDeferred(readyDeferred, deferredQueued, table, baseIndexArr, waitingEntry);
     waitingEntry = nextWaitingEntry;
   }

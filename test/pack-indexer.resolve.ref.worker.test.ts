@@ -344,7 +344,7 @@ describe("resolveDeltasAndWriteIdx REF_DELTA", () => {
       log,
     });
 
-    const backfillResolve = await resolveDeltasAndWriteIdx({
+    const backfillOptions = {
       env,
       packKey,
       packSize: head!.size,
@@ -357,7 +357,21 @@ describe("resolveDeltasAndWriteIdx REF_DELTA", () => {
       cacheCtx: createTestCacheContext("http://localhost/test"),
       writeIdx: false,
       existingIdxView: initialResolve.idxView,
-    });
+    };
+
+    // Every offset below is individually valid, but two index entries point
+    // to the same pack row. Backfill must reject the gap before publishing.
+    const { idxView } = initialResolve;
+    const offsets = idxView.offsets.slice();
+    offsets[idxView.sortedOffsetIndices[1]] = offsets[idxView.sortedOffsetIndices[0]];
+    await expect(
+      resolveDeltasAndWriteIdx({
+        ...backfillOptions,
+        existingIdxView: { ...idxView, offsets },
+      })
+    ).rejects.toThrow("existing idx view mismatch with scanned pack offsets");
+
+    const backfillResolve = await resolveDeltasAndWriteIdx(backfillOptions);
 
     expect(backfillResolve.idxBytes).toBe(0);
     expect(backfillScan.table.resolved.reduce((sum, value) => sum + value, 0)).toBe(3);

@@ -10,24 +10,24 @@
  * given every chance to resolve against later in-pack deltas; only the
  * remaining unresolved roots fall back to the active pack snapshot.
  *
- * Base payloads are held in a byte-budgeted LRU cache. On eviction, bases can
- * be recomputed from the pack via buffered pack reads. The typical case
- * requires zero extra reads beyond the sequential pass.
+ * A byte-budgeted LRU holds expanded bases. Pure OFS packs can also keep
+ * compressed ancestors for replay when their live spans fit the same budget.
+ * Otherwise evicted bases are rebuilt through buffered pack reads.
  */
 
-import type { CacheContext } from "@/worker/cache";
-import { exports as workerExports } from "cloudflare:workers";
+import type { MemoContext } from "@/worker/cache";
 import { bytesEqual } from "@/worker/common/bytes";
 import { bytesToHex } from "@/worker/common/hex";
 import { computeOidBytes, objTypeCode } from "@/worker/git/core/objects";
 import { applyGitDelta } from "@/worker/git/object-store/delta";
-import { findOidIndexFromBytes, parseIdxView } from "@/worker/git/object-store/idxView";
+import { findOidRunInIdx } from "@/worker/git/object-store/candidates";
+import { parseIdxView } from "@/worker/git/object-store/idxView";
 import type { IdxView } from "@/worker/git/object-store/types";
 import { ensureMemo, typeCodeToObjectType } from "@/worker/git/object-store/support";
 import { packIndexKey, packRefsKey } from "@/worker/keys";
 
 import { searchOffsetIndex, getRefBaseOidAt } from "../types";
-import type { ResolveOptions, ResolveResult } from "../types";
+import type { PackEntryTable, ResolveOptions, ResolveResult } from "../types";
 import { writeIdxV2 } from "../writeIdx";
 
 import { drainReadyDeferredQueue } from "./deferred";
@@ -41,12 +41,10 @@ import { throwIfAborted } from "./errors";
 import { readExternalBaseObject } from "./externalBase";
 import { resolveDeltaEntry, storeOid } from "./helpers";
 import { PayloadLRU } from "./payloadCache";
-import { inflateFromReader, SequentialReader } from "./reader";
+import { inflateFromReader, SequentialReader, type OfsReplay } from "./reader";
 import {
   createRefBaseLookup,
   enqueueWaitingRefDelta,
-  getResolvedBaseEntry,
-  noteResolvedEntry,
   promoteWaitingRefDeltas,
   type RefBaseLookup,
 } from "./refLookup";
@@ -87,8 +85,8 @@ export async function resolveDeltasAndWriteIdx(opts: ResolveOptions): Promise<Re
     opts.activeCatalog,
     opts.limiter
   );
-  const resolveOpts =
-    opts.cacheCtx === resolveCacheCtx ? opts : { ...opts, cacheCtx: resolveCacheCtx };
+  // Keep lazy external-base state local even when the caller reuses its options.
+  const resolveOpts: ResolveOptions = { ...opts, cacheCtx: resolveCacheCtx };
 
   log.info("resolve:start", { objectCount, unresolvedCount });
   throwIfAborted(opts.signal, log, "resolve:start");
@@ -97,8 +95,49 @@ export async function resolveDeltasAndWriteIdx(opts: ResolveOptions): Promise<Re
   }
   opts.onProgress?.(`Resolving deltas: 0% (0/${unresolvedCount})\r`);
 
-  const lru = new PayloadLRU(lruBudget ?? DEFAULT_LRU_BUDGET, objectCount);
+  const baseIndex = new Int32Array(objectCount).fill(-1);
+  // All entries follow the pack header. A nonzero last-use offset therefore
+  // also tells us which entries are bases, including late REF_DELTA promotions.
+  const deadlines = new Uint32Array(objectCount);
+  const ofsOnly = scanResult.refDeltaCount === 0;
+  // Every OFS base is known before the first inflate, including mixed packs.
+  for (let i = 0; i < objectCount; i++) {
+    if (table.types[i] !== 6) continue;
+    const base = searchOffsetIndex(table.offsets, table.ofsBaseOffsets[i]);
+    if (base < 0) {
+      throw new Error(
+        `resolve: OFS_DELTA at offset ${table.offsets[i]} references unknown base offset ${table.ofsBaseOffsets[i]}`
+      );
+    }
+    if (base >= i) throw new Error(`resolve: OFS_DELTA base is not ready for entry ${i}`);
+    baseIndex[i] = base;
+    deadlines[base] = table.offsets[i];
+  }
+
   const chunkSize = opts.chunkSize ?? DEFAULT_CHUNK_SIZE;
+  const payloadBudget = lruBudget ?? DEFAULT_LRU_BUDGET;
+  // Without exact OFS replay, lend up to a quarter of the payload budget
+  // to aligned replay pages. The two readers retain one window each.
+  const pageReserve = Math.min(
+    Math.floor(payloadBudget / 4),
+    2 * chunkSize,
+    Math.max(0, packSize - 2 * chunkSize)
+  );
+  // A single forward window already covers a small pack. Backfill can skip
+  // blob bases and whole blob delta chains, so its live set differs too.
+  const ofsReplay =
+    ofsOnly && !opts.existingIdxView && packSize > chunkSize
+      ? planOfsReplay(table, baseIndex, deadlines, payloadBudget, pageReserve)
+      : undefined;
+  const expandedBudget = payloadBudget - (ofsReplay?.peakBytes ?? pageReserve);
+  const pageBytes = chunkSize + (ofsReplay ? 0 : pageReserve);
+  const lru = new PayloadLRU(expandedBudget, objectCount);
+  log.debug("resolve:replay-budget", {
+    packKey,
+    expandedBudget,
+    compressedBytes: ofsReplay?.peakBytes ?? 0,
+    pageBytes,
+  });
   const progressInterval = Math.max(1, Math.floor(unresolvedCount / RESOLVE_PROGRESS_STEPS));
   // Two readers: one for the main sequential pass, one for rematerialization
   // and deferred work so cache misses do not trash the main pass window.
@@ -110,33 +149,16 @@ export async function resolveDeltasAndWriteIdx(opts: ResolveOptions): Promise<Re
     opts.limiter,
     opts.countSubrequest,
     log,
-    opts.signal
+    opts.signal,
+    ofsReplay
   );
-  const auxReader = new SequentialReader(
-    env,
-    packKey,
-    packSize,
-    chunkSize,
-    opts.limiter,
-    opts.countSubrequest,
-    log,
-    opts.signal
-  );
+  const auxReader = seqReader.createReplayReader(pageBytes);
 
-  const isBase = new Uint8Array(objectCount);
-  const baseIndex = new Int32Array(objectCount).fill(-1);
-  const deadlines = new Uint32Array(objectCount);
-  const resolvedTypeCodes = new Uint8Array(objectCount);
-
-  for (let i = 0; i < objectCount; i++) {
-    if (table.resolved[i]) {
-      resolvedTypeCodes[i] = table.types[i];
-    }
-  }
-
-  if (scanResult.refDeltaCount === 0) {
-    buildOfsDependencies(table, objectCount, isBase, baseIndex, deadlines);
-    propagateDeadlines(table, objectCount, baseIndex, deadlines);
+  if (ofsOnly) {
+    // OFS bases always precede their children. Once the last direct child
+    // has consumed a base, that child can stand on its own in the cache.
+    // Pinning the entire ancestry until the final descendant would evict
+    // the actual inputs for other, interleaved chains.
     lru.setDeadlines(deadlines);
     await seqReader.preload(table.offsets[0]);
 
@@ -148,8 +170,7 @@ export async function resolveDeltasAndWriteIdx(opts: ResolveOptions): Promise<Re
         await cacheResolvedBaseIfNeeded(
           table,
           i,
-          isBase,
-          resolvedTypeCodes,
+          deadlines,
           lru,
           seqReader,
           !!opts.existingIdxView
@@ -168,11 +189,12 @@ export async function resolveDeltasAndWriteIdx(opts: ResolveOptions): Promise<Re
         deltaReader: seqReader,
         baseReader: auxReader,
         baseIndex,
-        resolvedTypeCodes,
-        isBase,
         deadlines,
         refLookup: null,
       });
+      if (ofsReplay) {
+        releaseOfsAncestors(table, baseIndex, ofsReplay.lastUse, i, ofsReplay.entries);
+      }
       resolved++;
       logResolveProgress(
         log,
@@ -190,33 +212,27 @@ export async function resolveDeltasAndWriteIdx(opts: ResolveOptions): Promise<Re
     return await writeAndParseIdx(resolveOpts, packKey, packSize, table, objectCount, packChecksum);
   }
 
-  const refLookup = createRefBaseLookup(scanResult);
-  if (!refLookup) {
-    throw new Error("resolve: expected REF_DELTA lookup state for mixed pack");
-  }
-
-  for (let i = 0; i < objectCount; i++) {
-    if (table.resolved[i]) {
-      noteResolvedEntry(refLookup, table.oids, i);
-    }
-  }
-
   // Mixed packs need two kinds of dependency bookkeeping:
   // 1) REF_DELTA entries whose base OID is not mapped to an in-pack entry yet.
   //    Those stay in `refLookup` until some later resolution publishes the OID.
   // 2) Deltas whose in-pack base entry is already known but not resolved yet.
   //    Those register in the dependency queue so a late base can wake them in
   //    O(children) time without rescanning the whole deferred set.
+  const refLookup = createRefBaseLookup(scanResult);
   const dependencyQueue = createInPackDependencyQueue(objectCount);
   buildMixedDependencies(
     scanResult,
-    isBase,
     baseIndex,
     deadlines,
     refLookup,
     dependencyQueue,
     opts.existingIdxView
   );
+  // Use the same waiting lists for scanned and later-resolved bases. Visit
+  // scanned entries backwards to preserve the last matching duplicate.
+  for (let i = objectCount - 1; i >= 0; i--) {
+    if (table.resolved[i]) promoteWaitingRefDeltas(refLookup, i, table, baseIndex, deadlines);
+  }
   propagateDeadlines(table, objectCount, baseIndex, deadlines);
   lru.setDeadlines(deadlines);
   await seqReader.preload(table.offsets[0]);
@@ -231,26 +247,13 @@ export async function resolveDeltasAndWriteIdx(opts: ResolveOptions): Promise<Re
     lru.setCurrentOffset(table.offsets[i]);
 
     if (table.resolved[i]) {
-      await cacheResolvedBaseIfNeeded(
-        table,
-        i,
-        isBase,
-        resolvedTypeCodes,
-        lru,
-        seqReader,
-        !!opts.existingIdxView
-      );
+      await cacheResolvedBaseIfNeeded(table, i, deadlines, lru, seqReader, !!opts.existingIdxView);
       continue;
     }
 
     const bi = baseIndex[i];
-    if (table.types[i] === 7 && bi < 0) {
-      // A missing base OID at first sight is ambiguous: it may be a true thin
-      // pack external, or a later in-pack delta/base whose OID is not known
-      // yet. Defer external fallback until the in-pack promotion path is done.
-      deferred.push(i);
-      continue;
-    }
+    // An unknown REF base can still be a later in-pack entry. Defer external
+    // lookup until the in-pack promotion path is done.
     if (bi < 0 || !table.resolved[bi]) {
       deferred.push(i);
       continue;
@@ -264,8 +267,6 @@ export async function resolveDeltasAndWriteIdx(opts: ResolveOptions): Promise<Re
       deltaReader: seqReader,
       baseReader: auxReader,
       baseIndex,
-      resolvedTypeCodes,
-      isBase,
       deadlines,
       refLookup,
       dependencyQueue,
@@ -298,11 +299,9 @@ export async function resolveDeltasAndWriteIdx(opts: ResolveOptions): Promise<Re
     table,
     lru,
     reader: auxReader,
-    resolvedTypeCodes,
     refLookup,
     dependencyQueue,
     baseIndex,
-    isBase,
     deadlines,
   });
 
@@ -340,15 +339,13 @@ export async function resolveDeltasAndWriteIdx(opts: ResolveOptions): Promise<Re
     } else {
       storeOid(table, index, await computeOidBytes(baseObj.type, result));
     }
-    resolvedTypeCodes[index] = objTypeCode(baseObj.type);
-    table.objectTypes[index] = resolvedTypeCodes[index];
+    table.objectTypes[index] = objTypeCode(baseObj.type);
     scanResult.refsBuilder?.recordObject(index, baseObj.type, result);
     promoteWaitingRefDeltas(
       refLookup,
       index,
       table,
       baseIndex,
-      isBase,
       deadlines,
       readyDeferred,
       deferredQueued
@@ -361,7 +358,7 @@ export async function resolveDeltasAndWriteIdx(opts: ResolveOptions): Promise<Re
       table,
       baseIndex
     );
-    if (isBase[index]) {
+    if (deadlines[index]) {
       lru.set(index, { type: baseObj.type, payload: result });
     }
     resolved++;
@@ -384,11 +381,9 @@ export async function resolveDeltasAndWriteIdx(opts: ResolveOptions): Promise<Re
       table,
       lru,
       reader: auxReader,
-      resolvedTypeCodes,
       refLookup,
       dependencyQueue,
       baseIndex,
-      isBase,
       deadlines,
     });
   }
@@ -404,11 +399,9 @@ export async function resolveDeltasAndWriteIdx(opts: ResolveOptions): Promise<Re
     table,
     lru,
     reader: auxReader,
-    resolvedTypeCodes,
     refLookup,
     dependencyQueue,
     baseIndex,
-    isBase,
     deadlines,
   });
 
@@ -419,31 +412,68 @@ export async function resolveDeltasAndWriteIdx(opts: ResolveOptions): Promise<Re
   return await writeAndParseIdx(resolveOpts, packKey, packSize, table, objectCount, packChecksum);
 }
 
-function buildOfsDependencies(
-  table: ResolveOptions["scanResult"]["table"],
-  objectCount: number,
-  isBase: Uint8Array,
+// Every OFS entry has at most one parent, always earlier in pack order.
+// Only ancestors of the current entry can expire here. The same walk sizes
+// the cache before resolution and releases the actual bytes after use.
+function releaseOfsAncestors(
+  table: PackEntryTable,
   baseIndex: Int32Array,
-  deadlines: Uint32Array
-): void {
-  for (let i = 0; i < objectCount; i++) {
-    if (table.resolved[i]) continue;
-    const baseOff = table.ofsBaseOffsets[i];
-    const bi = searchOffsetIndex(table.offsets, baseOff);
-    if (bi < 0) {
-      throw new Error(
-        `resolve: OFS_DELTA at offset ${table.offsets[i]} references unknown base offset ${baseOff}`
-      );
-    }
-    baseIndex[i] = bi;
-    isBase[bi] = 1;
-    deadlines[bi] = Math.max(deadlines[bi], table.offsets[i]);
+  lastUse: Uint32Array,
+  index: number,
+  entries?: OfsReplay["entries"]
+): number {
+  let released = 0;
+  let parent = baseIndex[index];
+  while (parent >= 0 && lastUse[parent] === table.offsets[index]) {
+    released += table.spanEnds[parent] - table.offsets[parent] - table.headerLens[parent];
+    if (entries) entries[parent] = undefined;
+    parent = baseIndex[parent];
   }
+  return released;
+}
+
+function planOfsReplay(
+  table: PackEntryTable,
+  baseIndex: Int32Array,
+  deadlines: Uint32Array,
+  payloadBudget: number,
+  pageReserve: number
+): OfsReplay | undefined {
+  // Don't spend memory on compressed copies if all directly needed expanded
+  // bases fit already. The last child consumes its parent before caching itself.
+  let expanded = 0;
+  for (let i = 0; i < table.count; i++) {
+    const parent = baseIndex[i];
+    if (parent >= 0 && deadlines[parent] === table.offsets[i]) {
+      expanded -= table.decompressedSizes[parent];
+    }
+    if (deadlines[i]) expanded += table.decompressedSizes[i];
+    if (expanded > payloadBudget - pageReserve) break;
+  }
+  if (expanded <= payloadBudget - pageReserve) return undefined;
+
+  // A compressed delta is only useful with its entire chain. Keep ancestors
+  // through their final descendant, independently of expanded LRU deadlines.
+  // Reserve the exact peak and leave at least a quarter for hot expanded bases
+  // so long chains need not be reinflated for every child.
+  const lastUse = deadlines.slice();
+  propagateDeadlines(table, table.count, baseIndex, lastUse);
+  let live = 0;
+  let peakBytes = 0;
+  for (let i = 0; i < table.count; i++) {
+    if (lastUse[i]) {
+      live += table.spanEnds[i] - table.offsets[i] - table.headerLens[i];
+      if (live > payloadBudget * 0.75) return undefined;
+      peakBytes = Math.max(peakBytes, live);
+    } else {
+      live -= releaseOfsAncestors(table, baseIndex, lastUse, i);
+    }
+  }
+  return { peakBytes, lastUse, entries: new Array<Uint8Array | undefined>(table.count) };
 }
 
 function buildMixedDependencies(
   scanResult: ResolveOptions["scanResult"],
-  isBase: Uint8Array,
   baseIndex: Int32Array,
   deadlines: Uint32Array,
   refLookup: RefBaseLookup,
@@ -454,57 +484,20 @@ function buildMixedDependencies(
   for (let i = 0; i < objectCount; i++) {
     if (table.resolved[i]) continue;
 
-    if (table.types[i] === 6) {
-      const baseOff = table.ofsBaseOffsets[i];
-      const bi = searchOffsetIndex(table.offsets, baseOff);
-      if (bi < 0) {
-        throw new Error(
-          `resolve: OFS_DELTA at offset ${table.offsets[i]} references unknown base offset ${baseOff}`
-        );
+    if (table.types[i] === 7) {
+      // Backfill can resolve a same-pack REF by its already known idx row.
+      const base = existingIdxView ? findSamePackRefBaseEntry(scanResult, existingIdxView, i) : -1;
+      if (base < 0) {
+        enqueueWaitingRefDelta(refLookup, scanResult.refBaseOids, i);
+        continue;
       }
-      baseIndex[i] = bi;
-      isBase[bi] = 1;
-      deadlines[bi] = Math.max(deadlines[bi], table.offsets[i]);
-      if (!table.resolved[bi]) {
-        // OFS_DELTA entries know their base slot up front, so record the edge
-        // now when that base is still unresolved. Once the base resolves later
-        // in the pass, the dependency queue can wake this child immediately.
-        registerInPackDependency(dependencyQueue, baseIndex, i);
-      }
-      continue;
+      baseIndex[i] = base;
+      deadlines[base] = Math.max(deadlines[base], table.offsets[i]);
     }
 
-    if (table.types[i] !== 7) continue;
-    const idxBaseEntry = existingIdxView
-      ? findSamePackRefBaseEntry(scanResult, existingIdxView, i)
-      : -1;
-    if (idxBaseEntry >= 0 && idxBaseEntry !== i) {
-      // Backfill starts from a trusted `.idx`, so it already knows every
-      // same-pack REF_DELTA base OID before the scan result has resolved those
-      // entries. The idx is OID-sorted, so convert through the stored pack
-      // offset before assigning the resolver's pack-entry index.
-      baseIndex[i] = idxBaseEntry;
-      isBase[idxBaseEntry] = 1;
-      deadlines[idxBaseEntry] = Math.max(deadlines[idxBaseEntry], table.offsets[i]);
-      if (!table.resolved[idxBaseEntry]) {
-        registerInPackDependency(dependencyQueue, baseIndex, i);
-      }
-      continue;
-    }
-
-    const bi = getResolvedBaseEntry(refLookup, i);
-    if (bi >= 0) {
-      // This REF_DELTA already points at an in-pack entry whose OID was known
-      // during scan or was published by an earlier resolved base.
-      baseIndex[i] = bi;
-      isBase[bi] = 1;
-      deadlines[bi] = Math.max(deadlines[bi], table.offsets[i]);
-      continue;
-    }
-    // The base OID is not mapped to an in-pack entry yet. Keep it in the
-    // REF lookup so a later resolution can promote it, or the caller can treat
-    // it as a thin-pack external base once in-pack promotion is exhausted.
-    enqueueWaitingRefDelta(refLookup, i);
+    // Each delta has one base and is registered once, in this pass only.
+    const base = baseIndex[i];
+    if (base >= 0 && !table.resolved[base]) registerInPackDependency(dependencyQueue, base, i);
   }
 }
 
@@ -513,28 +506,13 @@ function findSamePackRefBaseEntry(
   existingIdxView: IdxView,
   entryIndex: number
 ): number {
-  const oidIndex = findOidIndexFromBytes(existingIdxView, scanResult.refBaseOids, entryIndex * 20);
-  if (oidIndex < 0) return -1;
-
-  let runStart = oidIndex;
-  while (runStart > 0) {
-    if (!idxOidMatchesRefBase(existingIdxView, scanResult.refBaseOids, entryIndex, runStart - 1)) {
-      break;
-    }
-    runStart--;
-  }
-
-  let runEnd = oidIndex;
-  while (runEnd + 1 < existingIdxView.count) {
-    if (!idxOidMatchesRefBase(existingIdxView, scanResult.refBaseOids, entryIndex, runEnd + 1)) {
-      break;
-    }
-    runEnd++;
-  }
+  const baseOid = getRefBaseOidAt(scanResult.refBaseOids, entryIndex);
+  const run = findOidRunInIdx(existingIdxView, baseOid);
+  if (!run) return -1;
 
   let firstDeltaBase = -1;
   let sawCurrentEntry = false;
-  for (let scanIndex = runStart; scanIndex <= runEnd; scanIndex++) {
+  for (let scanIndex = run.startIndex; scanIndex <= run.endIndex; scanIndex++) {
     const baseOffset = existingIdxView.offsets[scanIndex];
     const baseEntry = searchOffsetIndex(scanResult.table.offsets, baseOffset);
     if (baseEntry < 0) continue;
@@ -554,31 +532,16 @@ function findSamePackRefBaseEntry(
   return sawCurrentEntry ? -1 : firstDeltaBase;
 }
 
-function idxOidMatchesRefBase(
-  existingIdxView: IdxView,
-  refBaseOids: ResolveOptions["scanResult"]["refBaseOids"],
-  entryIndex: number,
-  oidIndex: number
-): boolean {
-  const refStart = entryIndex * 20;
-  const idxStart = oidIndex * 20;
-  for (let offset = 0; offset < 20; offset++) {
-    if (existingIdxView.rawNames[idxStart + offset] !== refBaseOids[refStart + offset]) {
-      return false;
-    }
-  }
-  return true;
-}
-
 function seedEntryOidsFromExistingIdx(
   scanResult: ResolveOptions["scanResult"],
   existingIdxView: IdxView
 ): void {
   const { table, objectCount } = scanResult;
-  for (let oidIndex = 0; oidIndex < objectCount; oidIndex++) {
-    const baseOffset = existingIdxView.offsets[oidIndex];
-    const entryIndex = searchOffsetIndex(table.offsets, baseOffset);
-    if (entryIndex < 0) {
+  // The idx already has a permutation in pack order. A one-to-one comparison
+  // also rejects duplicate offsets that would otherwise leave one row unset.
+  for (let entryIndex = 0; entryIndex < objectCount; entryIndex++) {
+    const oidIndex = existingIdxView.sortedOffsetIndices[entryIndex];
+    if (existingIdxView.offsets[oidIndex] !== table.offsets[entryIndex]) {
       throw new Error("resolve: existing idx view mismatch with scanned pack offsets");
     }
     table.oids.set(
@@ -608,16 +571,15 @@ function propagateDeadlines(
 }
 
 async function cacheResolvedBaseIfNeeded(
-  table: ResolveOptions["scanResult"]["table"],
+  table: PackEntryTable,
   index: number,
-  isBase: Uint8Array,
-  resolvedTypeCodes: Uint8Array,
+  deadlines: Uint32Array,
   lru: PayloadLRU,
   reader: SequentialReader,
   refsOnlyBackfill: boolean
 ): Promise<void> {
-  if (!isBase[index] || lru.get(index)) return;
-  const t = typeCodeToObjectType(resolvedTypeCodes[index]);
+  if (!deadlines[index] || lru.get(index)) return;
+  const t = typeCodeToObjectType(table.objectTypes[index]);
   if (!t) return;
   if (refsOnlyBackfill && t === "blob") return;
   const payload = await inflateFromReader(reader, table, index);
@@ -645,23 +607,12 @@ function logResolveProgress(
 }
 
 function ensureResolveCacheContext(
-  cacheCtx: CacheContext | undefined,
+  cacheCtx: MemoContext | undefined,
   repoId: string,
   activeCatalog: ResolveOptions["activeCatalog"],
   limiter: ResolveOptions["limiter"]
-): CacheContext {
-  const resolvedCacheCtx =
-    cacheCtx ??
-    ({
-      req: new Request("http://localhost"),
-      ctx: {
-        waitUntil() {},
-        passThroughOnException() {},
-        props: undefined,
-        exports: workerExports,
-      },
-      memo: {},
-    } satisfies CacheContext);
+): MemoContext {
+  const resolvedCacheCtx: MemoContext = cacheCtx ?? {};
 
   ensureMemo(resolvedCacheCtx, repoId);
   resolvedCacheCtx.memo = resolvedCacheCtx.memo || {};
