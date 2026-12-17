@@ -202,12 +202,12 @@ async function handleUploadPackPOST(
 async function handleReceivePackPOST(
   env: Env,
   route: RepositoryRoute,
-  request: Request,
-  ctx: ExecutionContext,
+  cacheCtx: CacheContext,
   db: Db,
   log: Logger
 ) {
-  return await handleStreamingReceivePackPOST(env, route.doName, request, ctx, {
+  return await handleStreamingReceivePackPOST(env, route.doName, cacheCtx.req, cacheCtx.ctx, {
+    cacheCtx,
     onRepoStateChanged: async ({ changed }) => {
       if (!changed) return;
       try {
@@ -480,8 +480,7 @@ export function registerGitRoutes(router: AppRouter) {
     return await handleReceivePackPOST(
       c.env,
       route,
-      c.req.raw,
-      workerExecutionContext(c),
+      authorized.cacheCtx,
       c.var.db,
       c.var.logFor({ service: "ReceiveAcl", repoId: route.doName })
     );

@@ -1,24 +1,48 @@
 import { expect } from "vitest";
-import { exports as workerExports } from "cloudflare:workers";
+import {
+  concatChunks,
+  createGitObject,
+  flushPkt,
+  pktLine,
+  decodePktLines,
+} from "@/worker/git/core";
+import type { ReceiveCommand } from "@/worker/git/operations/validation";
+import { decodePktTextLines } from "./fetch-protocol";
+import {
+  buildAppendOnlyDelta,
+  buildPack,
+  buildTreePayload,
+  makeCommit,
+  makeTree,
+  postReceivePack,
+} from "./test-helpers";
 
-import { concatChunks, flushPkt, pktLine, decodePktLines } from "@/worker/git/core";
-import { encodeGitObject } from "@/worker/git/core/objects";
-import { buildPack } from "./git-pack";
-import { buildTreePayload } from "./packed-repo";
-import { lookupPushAuth } from "./repoSeed";
-
-/**
- * No-op: all repos are now implicitly streaming.
- * Kept as a stub so existing test call-sites don't need updating.
- */
-export async function promoteToStreaming(_owner: string, _repo: string) {
-  // Streaming is the only mode after the closure release — nothing to do.
+export function buildReceiveBody(
+  commands: ReceiveCommand[],
+  pack?: Uint8Array,
+  capabilities = "report-status ofs-delta agent=test"
+): Uint8Array {
+  const lines = commands.map(({ oldOid, newOid, ref }, index) => {
+    const suffix = index === 0 ? `\0 ${capabilities}` : "";
+    return pktLine(`${oldOid} ${newOid} ${ref}${suffix}\n`);
+  });
+  lines.push(flushPkt());
+  if (pack) lines.push(pack);
+  return concatChunks(lines);
 }
 
 export function decodeReportStatus(responseBody: Uint8Array): string[] {
-  return decodePktLines(responseBody)
-    .filter((item) => item.type === "line")
-    .map((item: any) => String(item.text).trim());
+  const lines = decodePktTextLines(responseBody);
+  // Verify the complete status section including LF endings and the final flush.
+  const packets = lines.map((line) => pktLine(`${line}\n`));
+  expect(responseBody).toEqual(concatChunks([...packets, flushPkt()]));
+  return lines;
+}
+
+export async function expectReportStatus(response: Response, expected: string[]): Promise<void> {
+  expect(response.status).toBe(200);
+  expect(response.headers.get("Content-Type")).toBe("application/x-git-receive-pack-result");
+  expect(decodeReportStatus(new Uint8Array(await response.arrayBuffer()))).toEqual(expected);
 }
 
 export function decodeReceiveSideband(responseBody: Uint8Array): {
@@ -30,8 +54,10 @@ export function decodeReceiveSideband(responseBody: Uint8Array): {
   const fatal: string[] = [];
   const reportStatusChunks: Uint8Array[] = [];
 
-  for (const item of decodePktLines(responseBody)) {
-    if (item.type !== "line") continue;
+  const packets = decodePktLines(responseBody);
+  expect(packets.pop()).toEqual({ type: "flush" });
+  for (const item of packets) {
+    if (item.type !== "line") throw new Error(`Unexpected receive packet ${item.type}`);
     const raw = item.raw;
     const band = raw[0];
     const payload = raw.subarray(1);
@@ -44,9 +70,8 @@ export function decodeReceiveSideband(responseBody: Uint8Array): {
       progress.push(new TextDecoder().decode(payload));
       continue;
     }
-    if (band === 3) {
-      fatal.push(new TextDecoder().decode(payload));
-    }
+    if (band === 3) fatal.push(new TextDecoder().decode(payload));
+    else throw new Error(`Unexpected receive sideband ${band}`);
   }
 
   const reportStatus =
@@ -59,38 +84,40 @@ export async function buildStreamingReceiveBody(args: {
   parentOid: string;
   nextText: string;
   commitMessage: string;
-  capabilities: string;
+  capabilities?: string;
+  ref?: string;
+  oldOid?: string;
+  /** For thin packs, nextText is appended to the supplied base payload. */
+  deltaBase?: { oid: string; payload: Uint8Array };
 }): Promise<{
   body: Uint8Array;
   blob: { oid: string };
   tree: { oid: string };
   commit: { oid: string };
 }> {
-  const author = "You <you@example.com> 0 +0000";
-  const blobPayload = new TextEncoder().encode(args.nextText);
-  const blob = await encodeGitObject("blob", blobPayload);
-  const treePayload = buildTreePayload([{ mode: "100644", name: "README.md", oid: blob.oid }]);
-  const tree = await encodeGitObject("tree", treePayload);
-  const commitPayload = new TextEncoder().encode(
-    `tree ${tree.oid}\n` +
-      `parent ${args.parentOid}\n` +
-      `author ${author}\n` +
-      `committer ${author}\n\n` +
-      `${args.commitMessage}\n`
+  const next = new TextEncoder().encode(args.nextText);
+  const base = args.deltaBase;
+  const blobPayload = base ? concatChunks([base.payload, next]) : next;
+  const blob = await createGitObject("blob", blobPayload);
+  const tree = await makeTree(
+    buildTreePayload([{ mode: "100644", name: "README.md", oid: blob.oid }])
   );
-  const commit = await encodeGitObject("commit", commitPayload);
+  const commit = await makeCommit(tree.oid, `${args.commitMessage}\n`, [args.parentOid]);
   const pack = await buildPack([
-    { type: "blob", payload: blobPayload },
-    { type: "tree", payload: treePayload },
-    { type: "commit", payload: commitPayload },
+    base
+      ? { type: "ref-delta", baseOid: base.oid, delta: buildAppendOnlyDelta(base.payload, next) }
+      : { type: "blob", payload: blobPayload },
+    { type: "tree", payload: tree.payload },
+    { type: "commit", payload: commit.payload },
   ]);
+  const command = {
+    oldOid: args.oldOid ?? args.parentOid,
+    newOid: commit.oid,
+    ref: args.ref ?? "refs/heads/main",
+  };
 
   return {
-    body: concatChunks([
-      pktLine(`${args.parentOid} ${commit.oid} refs/heads/main\0 ${args.capabilities}\n`),
-      flushPkt(),
-      pack,
-    ]),
+    body: buildReceiveBody([command], pack, args.capabilities),
     blob,
     tree,
     commit,
@@ -113,25 +140,17 @@ export async function pushStreamingUpdate(
     parentOid,
     nextText,
     commitMessage: "streaming update",
-    capabilities: "report-status ofs-delta agent=test",
   });
 
-  const headers: Record<string, string> = {
-    "Content-Type": "application/x-git-receive-pack-request",
-  };
-  const auth = options?.authHeader ?? lookupPushAuth(owner, repo);
-  if (auth) headers.Authorization = auth;
-  const response = await workerExports.default.fetch(
+  const response = await postReceivePack(
     `https://example.com/${owner}/${repo}/git-receive-pack`,
-    {
-      method: "POST",
-      headers,
-      body: built.body,
-    } as any
+    built.body,
+    options
   );
-  expect(response.status).toBe(200);
-  expect(decodeReportStatus(new Uint8Array(await response.arrayBuffer()))).toContain(
-    "ok refs/heads/main"
-  );
+  await expectReportStatus(response, ["unpack ok", "ok refs/heads/main"]);
   return { commitOid: built.commit.oid, blob: built.blob, tree: built.tree, commit: built.commit };
+}
+
+export async function promoteToStreaming(_owner: string, _repo: string) {
+  // Streaming is the only mode after the closure release — nothing to do.
 }

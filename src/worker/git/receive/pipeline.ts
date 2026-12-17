@@ -1,23 +1,45 @@
 import type { CacheContext } from "@/worker/cache";
 import type { Logger } from "@/worker/common/logger";
 import type { RepoDurableObject } from "@/worker/do";
+import type { FinalizeReceiveResult, StagedPack } from "@/worker/do/repo/catalog";
 import type { PackCatalogRow } from "@/worker/do/repo/db/schema";
+import type { Limiter } from "@/worker/git/operations/limits";
 import type { ReceiveCommand, ReceiveStatus } from "@/worker/git/operations/validation";
 
-import { SubrequestLimiter } from "@/worker/git/operations/limits";
+import { getRepoStub, zeroOid } from "@/worker/common";
 import {
   resolveDeltasAndWriteIdx,
   runPackConnectivityCheck,
   scanPack,
 } from "@/worker/git/pack/indexer";
-import { doPrefix, r2PackKey } from "@/worker/keys";
+import { receivePackKey } from "@/worker/keys";
 import { deleteStagedPack, stagePackToR2, type StagedPackUpload } from "./r2Upload";
 import { buildReceiveReportStatus, isReceiveAbort, throwIfReceiveAborted } from "./support";
 
-type RepoStub = DurableObjectStub<RepoDurableObject>;
+type ReceiveLeaseContext = {
+  env: Env;
+  repoId: string;
+  ctx: ExecutionContext;
+  stub: DurableObjectStub<RepoDurableObject>;
+  leaseToken: string;
+  log: Logger;
+  limiter: Limiter;
+  countSubrequest(op: string, n?: number): void;
+};
+
+export type ExecuteReceivePipelineArgs = ReceiveLeaseContext & {
+  signal: AbortSignal;
+  packStream: ReadableStream<Uint8Array>;
+  expectedLength?: number;
+  activeCatalog: PackCatalogRow[];
+  commands: ReceiveCommand[];
+  cacheCtx: CacheContext;
+  onProgress?: (message: string) => void;
+};
 
 export type ReceivePipelineResult = {
   reportStatusBody: Uint8Array;
+  rejection?: string;
   changed: boolean;
   empty: boolean;
   packKey?: string;
@@ -38,135 +60,127 @@ export class ReceivePipelineHttpError extends Error {
 
 type ReceiveCleanupAttempt = "inline" | "retry";
 
-async function abortReceiveLease(args: {
-  stub: RepoStub;
-  leaseToken: string;
-  log: Logger;
-  reason: string;
-  attempt: ReceiveCleanupAttempt;
-}): Promise<boolean> {
-  try {
-    const cleared = await args.stub.abortReceive(args.leaseToken);
-    if (!cleared) {
-      args.log.warn("receive:abort-missed", {
-        reason: args.reason,
-        attempt: args.attempt,
-        leaseToken: args.leaseToken,
-      });
+// Only call this before publication starts or after an authoritative rejection.
+// A failed RPC on its own is never permission to delete a pack.
+export async function cleanupFailedReceive(
+  args: ReceiveLeaseContext,
+  failure: { reason: string; stagedUpload?: StagedPackUpload; leaseReleased?: boolean }
+): Promise<void> {
+  let releaseLease = !failure.leaseReleased;
+  let stagedUpload = failure.stagedUpload;
+  const fields = {
+    reason: failure.reason,
+    leaseToken: args.leaseToken,
+    packKey: stagedUpload?.packKey,
+  };
+
+  async function cleanup(attempt: ReceiveCleanupAttempt) {
+    if (releaseLease) {
+      try {
+        // A failed RPC can disconnect its stub. Use a new one on retry.
+        const stub = attempt === "inline" ? args.stub : getRepoStub(args.env, args.repoId);
+        args.countSubrequest("do:abort-receive");
+        const cleared = await args.limiter.run(
+          "do:abort-receive",
+          async () => await stub.abortReceive(args.leaseToken)
+        );
+        // A stale token cannot release a different lease, even on retry.
+        releaseLease = false;
+        if (!cleared) args.log.warn("receive:abort-missed", { ...fields, attempt });
+      } catch (error) {
+        args.log.warn("receive:abort-failed", { ...fields, attempt, error: String(error) });
+      }
     }
-    return cleared;
-  } catch (error) {
-    args.log.warn("receive:abort-failed", {
-      reason: args.reason,
-      attempt: args.attempt,
-      leaseToken: args.leaseToken,
-      error: String(error),
-    });
-    return false;
-  }
-}
 
-async function cleanupStagedPack(args: {
-  stagedUpload: StagedPackUpload | undefined;
-  log: Logger;
-  reason: string;
-  attempt: ReceiveCleanupAttempt;
-}): Promise<boolean> {
-  if (!args.stagedUpload) return true;
-
-  try {
-    await deleteStagedPack(args.stagedUpload);
-    return true;
-  } catch (error) {
-    args.log.warn("receive:staged-pack-cleanup-failed", {
-      reason: args.reason,
-      attempt: args.attempt,
-      packKey: args.stagedUpload.packKey,
-      error: String(error),
-    });
-    return false;
-  }
-}
-
-async function cleanupFailedReceive(args: {
-  ctx: ExecutionContext;
-  stub: RepoStub;
-  leaseToken: string;
-  stagedUpload: StagedPackUpload | undefined;
-  log: Logger;
-  reason: string;
-}): Promise<void> {
-  const leaseCleared = await abortReceiveLease({
-    stub: args.stub,
-    leaseToken: args.leaseToken,
-    log: args.log,
-    reason: args.reason,
-    attempt: "inline",
-  });
-  const stagedPackDeleted = await cleanupStagedPack({
-    stagedUpload: args.stagedUpload,
-    log: args.log,
-    reason: args.reason,
-    attempt: "inline",
-  });
-
-  if (leaseCleared && stagedPackDeleted) return;
-
-  args.log.warn("receive:cleanup-retry-scheduled", {
-    reason: args.reason,
-    leaseToken: args.leaseToken,
-    packKey: args.stagedUpload?.packKey,
-  });
-  args.ctx.waitUntil(
-    (async () => {
-      const retryLeaseCleared =
-        leaseCleared ||
-        (await abortReceiveLease({
-          stub: args.stub,
-          leaseToken: args.leaseToken,
-          log: args.log,
-          reason: args.reason,
-          attempt: "retry",
-        }));
-      const retryStagedPackDeleted =
-        stagedPackDeleted ||
-        (await cleanupStagedPack({
-          stagedUpload: args.stagedUpload,
-          log: args.log,
-          reason: args.reason,
-          attempt: "retry",
-        }));
-
-      if (!retryLeaseCleared || !retryStagedPackDeleted) {
-        args.log.error("receive:cleanup-retry-incomplete", {
-          reason: args.reason,
-          leaseCleared: retryLeaseCleared,
-          stagedPackDeleted: retryStagedPackDeleted,
-          leaseToken: args.leaseToken,
-          packKey: args.stagedUpload?.packKey,
+    if (stagedUpload) {
+      try {
+        await deleteStagedPack(stagedUpload);
+        stagedUpload = undefined;
+      } catch (error) {
+        args.log.warn("receive:staged-pack-cleanup-failed", {
+          ...fields,
+          attempt,
+          error: String(error),
         });
       }
-    })()
+    }
+  }
+
+  await cleanup("inline");
+  if (!releaseLease && !stagedUpload) return;
+
+  args.log.warn("receive:cleanup-retry-scheduled", fields);
+  args.ctx.waitUntil(
+    cleanup("retry").then(() => {
+      if (releaseLease || stagedUpload) {
+        args.log.error("receive:cleanup-retry-incomplete", {
+          ...fields,
+          leaseCleared: !releaseLease,
+          stagedPackDeleted: !stagedUpload,
+        });
+      }
+    })
   );
 }
 
-type ExecuteReceivePipelineArgs = {
-  env: Env;
-  repoId: string;
-  request: Request;
-  ctx: ExecutionContext;
-  packStream: ReadableStream<Uint8Array>;
-  bytesConsumed: number;
-  stub: RepoStub;
-  leaseToken: string;
-  activeCatalog: PackCatalogRow[];
-  commands: ReceiveCommand[];
-  log: Logger;
-  cacheCtx: CacheContext;
-  limiter: SubrequestLimiter;
-  countSubrequest(op: string, n?: number): void;
-  onProgress?: (message: string) => void;
-};
+async function finalizeReceive(
+  args: ExecuteReceivePipelineArgs,
+  stagedPack: StagedPack | undefined,
+  stagedUpload: StagedPackUpload | undefined
+): Promise<FinalizeReceiveResult> {
+  const token = args.leaseToken;
+  const packKey = stagedPack?.packKey;
+  try {
+    args.countSubrequest("do:finalize-receive");
+    return await args.limiter.run(
+      "do:finalize-receive",
+      async () => await args.stub.finalizeReceive({ token, commands: args.commands, stagedPack })
+    );
+  } catch (error) {
+    // The DO might have published the pack and updated refs before the reply
+    // was lost. Resolve against the same lease on a fresh RPC connection.
+    args.log.warn("receive:finalize-failed", { packKey, error: String(error) });
+    const outcome = await args.limiter
+      .run("do:resolve-receive-publication", async () => {
+        args.countSubrequest("do:resolve-receive-publication");
+        return await getRepoStub(args.env, args.repoId).resolveReceivePublication({
+          token,
+          packKey,
+        });
+      })
+      .catch((recoveryError) => {
+        args.log.error("receive:publication-resolution-failed", {
+          packKey,
+          error: String(recoveryError),
+        });
+      });
+    if (outcome?.status === "committed") {
+      args.log.info("receive:publication-recovered", { packKey });
+      return {
+        ...outcome,
+        statuses: args.commands.map(({ ref }) => ({ ref, ok: true })),
+      };
+    }
+    if (outcome?.status === "aborted") {
+      args.log.warn("receive:publication-aborted", { packKey });
+      await cleanupFailedReceive(args, {
+        reason: "publication-aborted",
+        stagedUpload,
+        leaseReleased: true,
+      });
+      throw error;
+    }
+
+    // Preserve the bytes if the DO could not rule out a commit. This also
+    // protects the pack if resolving the first transport error fails.
+    args.log.error("receive:publication-unknown", { packKey });
+    throw new ReceivePipelineHttpError(
+      503,
+      "publication-unknown",
+      "Could not confirm the push outcome. Check remote refs before retrying."
+    );
+  }
+}
 
 function buildReceiveResult(args: {
   unpackOk: boolean;
@@ -178,7 +192,11 @@ function buildReceiveResult(args: {
   packKey?: string;
   packBytes?: number;
 }): ReceivePipelineResult {
+  // A rejected batch still needs a failure signal when the client did not
+  // negotiate per-ref status packets. Keep the first failing command's reason.
+  const rejected = args.statuses.find((status) => !status.ok);
   return {
+    rejection: rejected ? rejected.msg || "rejected" : undefined,
     reportStatusBody: buildReceiveReportStatus({
       unpackOk: args.unpackOk,
       unpackMessage: args.unpackMessage,
@@ -196,34 +214,23 @@ export async function executeReceivePipeline(
   args: ExecuteReceivePipelineArgs
 ): Promise<ReceivePipelineResult> {
   let stagedUpload: StagedPackUpload | undefined;
+  let stagedPack: StagedPack | undefined;
 
   try {
-    const hasNonDelete = args.commands.some((command) => !/^0{40}$/i.test(command.newOid));
-    let stagedPack:
-      | {
-          packKey: string;
-          packBytes: number;
-          idxBytes: number;
-          objectCount: number;
-        }
-      | undefined;
-
+    const hasNonDelete = args.commands.some((command) => command.newOid !== zeroOid());
     if (hasNonDelete) {
-      const packKey = r2PackKey(
-        doPrefix(args.stub.id.toString()),
-        `pack-rx-${args.leaseToken}.pack`
-      );
+      const packKey = receivePackKey(args.stub.id.toString(), args.leaseToken);
       stagedUpload = await stagePackToR2({
         env: args.env,
-        request: args.request,
+        log: args.log,
         packStream: args.packStream,
         packKey,
-        bytesConsumed: args.bytesConsumed,
+        expectedLength: args.expectedLength,
         limiter: args.limiter,
         countSubrequest: args.countSubrequest,
         onProgress: args.onProgress,
       });
-      throwIfReceiveAborted(args.request, args.log, "stage-pack");
+      throwIfReceiveAborted(args.signal, args.log, "stage-pack");
 
       const scanResult = await scanPack({
         env: args.env,
@@ -232,10 +239,10 @@ export async function executeReceivePipeline(
         limiter: args.limiter,
         countSubrequest: (n = 1) => args.countSubrequest("r2:scan-pack", n),
         log: args.log,
-        signal: args.request.signal,
+        signal: args.signal,
         onProgress: args.onProgress,
       });
-      throwIfReceiveAborted(args.request, args.log, "scan-pack");
+      throwIfReceiveAborted(args.signal, args.log, "scan-pack");
 
       const resolveResult = await resolveDeltasAndWriteIdx({
         env: args.env,
@@ -248,10 +255,10 @@ export async function executeReceivePipeline(
         activeCatalog: args.activeCatalog,
         cacheCtx: args.cacheCtx,
         repoId: args.repoId,
-        signal: args.request.signal,
+        signal: args.signal,
         onProgress: args.onProgress,
       });
-      throwIfReceiveAborted(args.request, args.log, "resolve-pack");
+      throwIfReceiveAborted(args.signal, args.log, "resolve-pack");
 
       const connectivityStatuses = args.commands.map((command) => ({
         ref: command.ref,
@@ -269,17 +276,13 @@ export async function executeReceivePipeline(
         statuses: connectivityStatuses,
         log: args.log,
         cacheCtx: args.cacheCtx,
+        signal: args.signal,
       });
-      throwIfReceiveAborted(args.request, args.log, "connectivity-check");
+      throwIfReceiveAborted(args.signal, args.log, "connectivity-check");
 
       if (!connectivityStatuses.every((status) => status.ok)) {
-        args.countSubrequest("do:abort-receive");
-        await cleanupFailedReceive({
-          ctx: args.ctx,
-          stub: args.stub,
-          leaseToken: args.leaseToken,
+        await cleanupFailedReceive(args, {
           stagedUpload,
-          log: args.log,
           reason: "connectivity-rejected",
         });
         args.log.warn("receive:connectivity-rejected", {
@@ -300,88 +303,94 @@ export async function executeReceivePipeline(
         idxBytes: resolveResult.idxBytes,
         objectCount: resolveResult.objectCount,
       };
+    } else {
+      // Delete-only requests have no pack consumer. Release the request body
+      // just as we do when preflight rejects the commands.
+      await args.packStream.cancel().catch((error) => {
+        args.log.warn("receive:cancel-pack-failed", { error: String(error) });
+      });
     }
 
-    args.countSubrequest("do:finalize-receive");
-    throwIfReceiveAborted(args.request, args.log, "finalize-receive");
+    throwIfReceiveAborted(args.signal, args.log, "finalize-receive");
     args.onProgress?.("Updating refs\n");
-    const finalize = await args.stub.finalizeReceive({
-      token: args.leaseToken,
-      commands: args.commands,
-      stagedPack,
+  } catch (error) {
+    await cleanupFailedReceive(args, {
+      stagedUpload,
+      reason: isReceiveAbort(args.signal, error) ? "receive-aborted" : "receive-error",
     });
+    throw error;
+  }
 
-    if (finalize.status === "lease_mismatch") {
-      await cleanupStagedPack({
+  // Once finalize starts, cleanup depends on the DO's publication decision.
+  // Keep response formatting and background scheduling outside the rollback scope.
+  const finalize = await finalizeReceive(args, stagedPack, stagedUpload);
+
+  if (finalize.status === "lease_mismatch") {
+    // A replay can encounter a consumed lease for an already-published key.
+    if (finalize.cleanupAllowed) {
+      await cleanupFailedReceive(args, {
         stagedUpload,
-        log: args.log,
         reason: "finalize-lease-mismatch",
-        attempt: "inline",
-      });
-      args.log.warn("receive:lease-mismatch", { leaseToken: args.leaseToken });
-      throw new ReceivePipelineHttpError(
-        503,
-        "lease-mismatch",
-        "Repository receive lease expired before commit."
-      );
-    }
-
-    if (finalize.status === "ref_conflict") {
-      await cleanupStagedPack({
-        stagedUpload,
-        log: args.log,
-        reason: "finalize-ref-conflict",
-        attempt: "inline",
-      });
-      args.log.warn("receive:ref-conflict", {
-        conflictCount: finalize.statuses.filter((status) => !status.ok).length,
-        stage: "finalize",
-      });
-      return buildReceiveResult({
-        unpackOk: true,
-        commands: args.commands,
-        statuses: finalize.statuses,
-        changed: false,
-        empty: false,
+        leaseReleased: true,
       });
     }
+    args.log.warn("receive:lease-mismatch", {
+      leaseToken: args.leaseToken,
+      cleanupAllowed: finalize.cleanupAllowed,
+    });
+    throw new ReceivePipelineHttpError(
+      503,
+      "lease-mismatch",
+      "Repository receive lease expired before commit."
+    );
+  }
 
-    if (finalize.shouldQueueCompaction) {
-      args.log.info("receive:compaction-requested", { repoId: args.repoId });
-      args.ctx.waitUntil(
-        args.env.REPO_TASKS_QUEUE.send({
-          kind: "compaction",
-          doId: args.stub.id.toString(),
-          repoId: args.repoId,
-        }).catch((error) => {
+  if (finalize.status === "ref_conflict") {
+    await cleanupFailedReceive(args, {
+      stagedUpload,
+      reason: "finalize-ref-conflict",
+      leaseReleased: true,
+    });
+    args.log.warn("receive:ref-conflict", {
+      conflictCount: finalize.statuses.filter((status) => !status.ok).length,
+      stage: "finalize",
+    });
+    return buildReceiveResult({
+      unpackOk: true,
+      commands: args.commands,
+      statuses: finalize.statuses,
+      changed: false,
+      empty: false,
+    });
+  }
+
+  if (finalize.shouldQueueCompaction) {
+    args.log.info("receive:compaction-requested", { repoId: args.repoId });
+    args.ctx.waitUntil(
+      Promise.resolve()
+        .then(() =>
+          args.env.REPO_TASKS_QUEUE.send({
+            kind: "compaction",
+            doId: args.stub.id.toString(),
+            repoId: args.repoId,
+          })
+        )
+        .catch((error) => {
           args.log.warn("receive:compaction-enqueue-failed", {
             repoId: args.repoId,
             error: String(error),
           });
         })
-      );
-    }
-
-    return buildReceiveResult({
-      unpackOk: true,
-      commands: args.commands,
-      statuses: finalize.statuses,
-      changed: finalize.changed,
-      empty: finalize.empty,
-      packKey: stagedPack?.packKey,
-      packBytes: stagedPack?.packBytes,
-    });
-  } catch (error) {
-    args.countSubrequest("do:abort-receive");
-    const aborted = isReceiveAbort(args.request, error);
-    await cleanupFailedReceive({
-      ctx: args.ctx,
-      stub: args.stub,
-      leaseToken: args.leaseToken,
-      stagedUpload,
-      log: args.log,
-      reason: aborted ? "receive-aborted" : "receive-error",
-    });
-    throw error;
+    );
   }
+
+  return buildReceiveResult({
+    unpackOk: true,
+    commands: args.commands,
+    statuses: finalize.statuses,
+    changed: finalize.changed,
+    empty: finalize.empty,
+    packKey: stagedPack?.packKey,
+    packBytes: stagedPack?.packBytes,
+  });
 }

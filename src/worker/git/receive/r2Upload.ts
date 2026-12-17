@@ -1,7 +1,7 @@
-import { bytesToHex, createDigestStream } from "@/worker/common";
+import { bytesEqual, createDigestStream, type Logger } from "@/worker/common";
 import { packIndexKey, packRefsKey } from "@/worker/keys";
-import { SubrequestLimiter } from "../operations/limits";
-import { appendBytes, cloneBytes } from "./bytes";
+import type { Limiter } from "../operations/limits";
+import { appendBytes } from "./bytes";
 
 const MULTIPART_PART_BYTES = 8 * 1024 * 1024;
 const PACK_HEADER_BYTES = 12;
@@ -80,7 +80,10 @@ function parseContentLength(request: Request): number | undefined {
   return parsed;
 }
 
-function getRemainingBodyLength(request: Request, bytesConsumed: number): number | undefined {
+export function getRemainingBodyLength(
+  request: Request,
+  bytesConsumed: number
+): number | undefined {
   const contentLength = parseContentLength(request);
   if (contentLength === undefined || contentLength < bytesConsumed) return undefined;
   return contentLength - bytesConsumed;
@@ -97,348 +100,244 @@ function validatePackHeader(prefix: Uint8Array<ArrayBufferLike>): void {
   }
 }
 
-async function updateTrailerWindow(
-  digestWriter: WritableStreamDefaultWriter<Uint8Array>,
-  previousTail: Uint8Array<ArrayBufferLike>,
-  nextChunk: Uint8Array<ArrayBufferLike>
-): Promise<Uint8Array<ArrayBufferLike>> {
-  const combined = new Uint8Array(previousTail.byteLength + nextChunk.byteLength);
-  combined.set(previousTail, 0);
-  combined.set(nextChunk, previousTail.byteLength);
-
-  if (combined.byteLength <= PACK_TRAILER_BYTES) {
-    return combined;
-  }
-
-  const digestBytes = combined.subarray(0, combined.byteLength - PACK_TRAILER_BYTES);
-  const nextTail = combined.subarray(combined.byteLength - PACK_TRAILER_BYTES);
-  await digestWriter.write(digestBytes);
-  return cloneBytes(nextTail);
-}
-
-async function stageKnownLengthPack(args: {
+type StagePackOptions = {
   env: Env;
+  log: Logger;
   packKey: string;
-  expectedLength: number;
   packStream: ReadableStream<Uint8Array>;
-  limiter: SubrequestLimiter;
+  expectedLength?: number;
+  limiter: Limiter;
   countSubrequest(op: string, n?: number): void;
   onProgress?: (message: string) => void;
-}): Promise<StagedPackUpload> {
-  if (args.expectedLength <= 0) {
-    throw new Error("Streaming receive expected a non-empty pack body.");
+};
+
+async function updateTrailerWindow(
+  digestWriter: WritableStreamDefaultWriter<Uint8Array>,
+  tail: Uint8Array,
+  chunk: Uint8Array
+): Promise<Uint8Array> {
+  // Retain just the possible checksum. Large input chunks can go straight
+  // into the digest without allocating a combined copy of the payload.
+  if (chunk.byteLength >= PACK_TRAILER_BYTES) {
+    const end = chunk.byteLength - PACK_TRAILER_BYTES;
+    if (tail.byteLength) await digestWriter.write(tail);
+    if (end) await digestWriter.write(chunk.subarray(0, end));
+    return chunk.slice(end);
   }
 
-  const fixedLengthStream = new FixedLengthStream(args.expectedLength);
-  const uploadWriter = fixedLengthStream.writable.getWriter();
-  const digestStream = createDigestStream("SHA-1");
-  const digestWriter = digestStream.getWriter();
-  const reader = args.packStream.getReader();
+  const combined = appendBytes(tail, chunk);
+  if (combined.byteLength <= PACK_TRAILER_BYTES) return combined;
+  const end = combined.byteLength - PACK_TRAILER_BYTES;
+  await digestWriter.write(combined.subarray(0, end));
+  return combined.subarray(end);
+}
 
-  args.countSubrequest("r2:put-pack");
-  const putPromise = args.limiter.run("r2:put-pack", async () => {
-    return await args.env.REPO_BUCKET.put(args.packKey, fixedLengthStream.readable);
-  });
+// Both the fixed-length and multipart writers must see exactly the bytes we
+// validate. Await each write to keep backpressure on the request body.
+async function copyPack(
+  args: StagePackOptions,
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  write: (chunk: Uint8Array) => Promise<void>
+): Promise<number> {
+  const digest = createDigestStream("SHA-1");
+  const writer = digest.getWriter();
+  let header: Uint8Array = new Uint8Array(0);
+  let tail: Uint8Array = new Uint8Array(0);
   let totalBytes = 0;
-  let headerPrefix: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
-  let tail: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
-  const progressInterval = Math.max(1, Math.floor(args.expectedLength / UPLOAD_PROGRESS_STEPS));
-  let lastReportedStep = 0;
-
-  args.onProgress?.(
-    `Uploading pack to object storage: 0% (0 B/${formatProgressBytes(args.expectedLength)})\r`
+  const progressInterval = Math.max(
+    1,
+    Math.floor((args.expectedLength ?? 0) / UPLOAD_PROGRESS_STEPS)
   );
+  let lastReported = 0;
 
   try {
     while (true) {
-      const next = await reader.read();
-      if (next.done) break;
-      const chunk = cloneBytes(next.value);
-
-      totalBytes += chunk.byteLength;
-      if (headerPrefix.byteLength < PACK_HEADER_BYTES) {
-        const headerNeeded = PACK_HEADER_BYTES - headerPrefix.byteLength;
-        headerPrefix = appendBytes(headerPrefix, chunk.subarray(0, headerNeeded));
-        validatePackHeader(headerPrefix);
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value.byteLength) continue;
+      totalBytes += value.byteLength;
+      if (header.byteLength < PACK_HEADER_BYTES) {
+        header = appendBytes(header, value.subarray(0, PACK_HEADER_BYTES - header.byteLength));
+        validatePackHeader(header);
       }
-
-      tail = await updateTrailerWindow(digestWriter, tail, chunk);
-      await uploadWriter.write(chunk);
-      lastReportedStep = emitKnownLengthUploadProgress({
-        onProgress: args.onProgress,
-        uploadedBytes: totalBytes,
-        totalBytes: args.expectedLength,
-        progressInterval,
-        lastReportedStep,
-      });
+      tail = await updateTrailerWindow(writer, tail, value);
+      await write(value);
+      if (args.expectedLength === undefined) {
+        lastReported = emitStreamingUploadProgress({
+          onProgress: args.onProgress,
+          uploadedBytes: totalBytes,
+          reportEveryBytes: MULTIPART_PART_BYTES,
+          lastReportedBytes: lastReported,
+        });
+      } else {
+        lastReported = emitKnownLengthUploadProgress({
+          onProgress: args.onProgress,
+          uploadedBytes: totalBytes,
+          totalBytes: args.expectedLength,
+          progressInterval,
+          lastReportedStep: lastReported,
+        });
+      }
     }
 
-    if (totalBytes !== args.expectedLength) {
+    if (args.expectedLength !== undefined && totalBytes !== args.expectedLength) {
       throw new Error("Received pack length did not match Content-Length.");
     }
     if (totalBytes < PACK_HEADER_BYTES + PACK_TRAILER_BYTES) {
       throw new Error("Received pack body was too short.");
     }
 
-    await digestWriter.close();
-    const computedDigest = new Uint8Array(await digestStream.digest);
-    if (bytesToHex(computedDigest) !== bytesToHex(tail)) {
+    await writer.close();
+    if (!bytesEqual(new Uint8Array(await digest.digest), tail)) {
       throw new Error("Received pack trailer SHA-1 did not match the streamed body.");
     }
-
-    await uploadWriter.close();
-    await putPromise;
-    return {
-      packKey: args.packKey,
-      packBytes: totalBytes,
-      async cleanup() {
-        await deleteStagedPackArtifacts({
-          env: args.env,
-          packKey: args.packKey,
-          limiter: args.limiter,
-          countSubrequest: args.countSubrequest,
-        });
-      },
-    };
+    return totalBytes;
   } catch (error) {
-    try {
-      await uploadWriter.abort(error);
-    } catch {}
-    try {
-      await reader.cancel(error);
-    } catch {}
-    try {
-      await deletePackArtifact({
-        env: args.env,
-        key: args.packKey,
-        limiter: args.limiter,
-        countSubrequest: args.countSubrequest,
-        op: "r2:delete-staged-pack",
-      });
-    } catch {}
+    // Aborting the writer can also reject the digest promise.
+    await Promise.allSettled([writer.abort(error), digest.digest]);
     throw error;
+  } finally {
+    writer.releaseLock();
   }
 }
 
-async function uploadMultipartPart(args: {
-  upload: R2MultipartUpload;
-  partNumber: number;
-  bytes: Uint8Array;
-  limiter: SubrequestLimiter;
-  countSubrequest(op: string, n?: number): void;
-}): Promise<R2UploadedPart> {
-  args.countSubrequest("r2:upload-pack-part");
-  return await args.limiter.run("r2:upload-pack-part", async () => {
-    return await args.upload.uploadPart(args.partNumber, args.bytes);
+async function stageKnownLengthPack(
+  args: StagePackOptions,
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  expectedLength: number
+): Promise<number> {
+  if (expectedLength <= 0) {
+    throw new Error("Streaming receive expected a non-empty pack body.");
+  }
+  args.onProgress?.(
+    `Uploading pack to object storage: 0% (0 B/${formatProgressBytes(expectedLength)})\r`
+  );
+  const fixed = new FixedLengthStream(expectedLength);
+  const writer = fixed.writable.getWriter();
+  args.countSubrequest("r2:put-pack");
+  const put = args.limiter.run("r2:put-pack", () =>
+    args.env.REPO_BUCKET.put(args.packKey, fixed.readable)
+  );
+  const pump = copyPack(args, reader, (chunk) => writer.write(chunk)).then(async (bytes) => {
+    await writer.close();
+    return bytes;
   });
-}
-
-async function stageMultipartPack(args: {
-  env: Env;
-  packKey: string;
-  packStream: ReadableStream<Uint8Array>;
-  limiter: SubrequestLimiter;
-  countSubrequest(op: string, n?: number): void;
-  onProgress?: (message: string) => void;
-}): Promise<StagedPackUpload> {
-  args.countSubrequest("r2:create-pack-multipart");
-  const upload = await args.limiter.run("r2:create-pack-multipart", async () => {
-    return await args.env.REPO_BUCKET.createMultipartUpload(args.packKey);
-  });
-  const digestStream = createDigestStream("SHA-1");
-  const digestWriter = digestStream.getWriter();
-  const reader = args.packStream.getReader();
-
-  const uploadedParts: R2UploadedPart[] = [];
-  let buffered: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
-  let totalBytes = 0;
-  let headerPrefix: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
-  let tail: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
-  let partNumber = 1;
-  let lastReportedBytes = 0;
-
-  args.onProgress?.("Uploading pack to object storage: streaming upload started\n");
 
   try {
-    while (true) {
-      const next = await reader.read();
-      if (next.done) break;
-      const chunk = cloneBytes(next.value);
+    // Observe both promises immediately. R2 can fail before it starts reading,
+    // and a bad checksum can fail the producer while the put is still running.
+    const [bytes] = await Promise.all([pump, put]);
+    return bytes;
+  } catch (error) {
+    // Settle the put before deleting its key so a late write cannot resurrect it.
+    await Promise.allSettled([
+      reader.cancel(error),
+      fixed.readable.cancel(error),
+      writer.abort(error),
+      pump,
+      put,
+    ]);
+    throw error;
+  } finally {
+    writer.releaseLock();
+  }
+}
 
-      totalBytes += chunk.byteLength;
-      if (headerPrefix.byteLength < PACK_HEADER_BYTES) {
-        const headerNeeded = PACK_HEADER_BYTES - headerPrefix.byteLength;
-        headerPrefix = appendBytes(headerPrefix, chunk.subarray(0, headerNeeded));
-        validatePackHeader(headerPrefix);
+async function stageMultipartPack(
+  args: StagePackOptions,
+  reader: ReadableStreamDefaultReader<Uint8Array>
+): Promise<number> {
+  args.onProgress?.("Uploading pack to object storage: streaming upload started\n");
+  args.countSubrequest("r2:create-pack-multipart");
+  const upload = await args.limiter.run("r2:create-pack-multipart", () =>
+    args.env.REPO_BUCKET.createMultipartUpload(args.packKey)
+  );
+
+  try {
+    const uploadedParts: R2UploadedPart[] = [];
+    const part = new Uint8Array(MULTIPART_PART_BYTES);
+    let filled = 0;
+
+    async function flushPart() {
+      const partNumber = uploadedParts.length + 1;
+      args.countSubrequest("r2:upload-pack-part");
+      const uploaded = await args.limiter.run("r2:upload-pack-part", () =>
+        upload.uploadPart(partNumber, part.subarray(0, filled))
+      );
+      uploadedParts.push(uploaded);
+      // R2 has consumed this slice. It is now safe to reuse the buffer.
+      filled = 0;
+    }
+
+    const totalBytes = await copyPack(args, reader, async (chunk) => {
+      let offset = 0;
+      while (offset < chunk.byteLength) {
+        const length = Math.min(chunk.byteLength - offset, part.byteLength - filled);
+        part.set(chunk.subarray(offset, offset + length), filled);
+        offset += length;
+        filled += length;
+        if (filled === part.byteLength) await flushPart();
       }
-
-      tail = await updateTrailerWindow(digestWriter, tail, chunk);
-      buffered = appendBytes(buffered, chunk);
-      lastReportedBytes = emitStreamingUploadProgress({
-        onProgress: args.onProgress,
-        uploadedBytes: totalBytes,
-        reportEveryBytes: MULTIPART_PART_BYTES,
-        lastReportedBytes,
-      });
-
-      while (buffered.byteLength >= MULTIPART_PART_BYTES) {
-        const partBytes = buffered.slice(0, MULTIPART_PART_BYTES);
-        buffered = buffered.slice(MULTIPART_PART_BYTES);
-        uploadedParts.push(
-          await uploadMultipartPart({
-            upload,
-            partNumber,
-            bytes: partBytes,
-            limiter: args.limiter,
-            countSubrequest: args.countSubrequest,
-          })
-        );
-        partNumber++;
-      }
-    }
-
-    if (totalBytes < PACK_HEADER_BYTES + PACK_TRAILER_BYTES) {
-      throw new Error("Received pack body was too short.");
-    }
-
-    if (buffered.byteLength === 0 && uploadedParts.length === 0) {
-      throw new Error("Streaming receive expected a non-empty pack body.");
-    }
-
-    uploadedParts.push(
-      await uploadMultipartPart({
-        upload,
-        partNumber,
-        bytes: buffered,
-        limiter: args.limiter,
-        countSubrequest: args.countSubrequest,
-      })
-    );
-
-    await digestWriter.close();
-    const computedDigest = new Uint8Array(await digestStream.digest);
-    if (bytesToHex(computedDigest) !== bytesToHex(tail)) {
-      throw new Error("Received pack trailer SHA-1 did not match the streamed body.");
-    }
-
-    args.countSubrequest("r2:complete-pack-multipart");
-    await args.limiter.run("r2:complete-pack-multipart", async () => {
-      await upload.complete(uploadedParts);
     });
+
+    // An exact multiple of the part size already ended with a full part.
+    if (filled > 0) await flushPart();
+    args.countSubrequest("r2:complete-pack-multipart");
+    await args.limiter.run("r2:complete-pack-multipart", () => upload.complete(uploadedParts));
     args.onProgress?.(
       `Uploading pack to object storage: done (${formatProgressBytes(totalBytes)})\n`
     );
-
-    return {
-      packKey: args.packKey,
-      packBytes: totalBytes,
-      async cleanup() {
-        await deleteStagedPackArtifacts({
-          env: args.env,
-          packKey: args.packKey,
-          limiter: args.limiter,
-          countSubrequest: args.countSubrequest,
-        });
-      },
-    };
+    return totalBytes;
   } catch (error) {
+    args.countSubrequest("r2:abort-pack-multipart");
     try {
-      await reader.cancel(error);
-    } catch {}
-    try {
-      await upload.abort();
-    } catch {}
-    try {
-      await deletePackArtifact({
-        env: args.env,
-        key: args.packKey,
-        limiter: args.limiter,
-        countSubrequest: args.countSubrequest,
-        op: "r2:delete-staged-pack",
+      await args.limiter.run("r2:abort-pack-multipart", () => upload.abort());
+      args.log.debug("receive:multipart-aborted", { packKey: args.packKey });
+    } catch (abortError) {
+      args.log.warn("receive:multipart-abort-failed", {
+        packKey: args.packKey,
+        error: String(abortError),
       });
-    } catch {}
+    }
     throw error;
   }
 }
 
-async function deletePackArtifact(args: {
-  env: Env;
-  key: string;
-  limiter: SubrequestLimiter;
-  countSubrequest(op: string, n?: number): void;
-  op: string;
-}): Promise<void> {
-  args.countSubrequest(args.op);
-  await args.limiter.run(args.op, async () => {
-    await args.env.REPO_BUCKET.delete(args.key);
-  });
-}
+export async function stagePackToR2(args: StagePackOptions): Promise<StagedPackUpload> {
+  const { env, packKey, limiter, countSubrequest, log, expectedLength } = args;
+  const reader = args.packStream.getReader();
 
-async function deleteStagedPackArtifacts(args: {
-  env: Env;
-  packKey: string;
-  limiter: SubrequestLimiter;
-  countSubrequest(op: string, n?: number): void;
-}): Promise<void> {
-  // Cleanup is intentionally split per artifact so logs and request accounting
-  // can identify which platform call hit the budget or failed.
-  const failures: string[] = [];
-  const artifacts = [
-    { key: args.packKey, op: "r2:delete-staged-pack" },
-    { key: packIndexKey(args.packKey), op: "r2:delete-pack-idx" },
-    { key: packRefsKey(args.packKey), op: "r2:delete-pack-refs" },
-  ];
-
-  for (const artifact of artifacts) {
-    try {
-      await deletePackArtifact({
-        env: args.env,
-        key: artifact.key,
-        limiter: args.limiter,
-        countSubrequest: args.countSubrequest,
-        op: artifact.op,
-      });
-    } catch (error) {
-      failures.push(`${artifact.op}:${String(error)}`);
-    }
+  async function cleanup() {
+    // These immutable artifacts share one publication decision. A single
+    // idempotent delete also leaves more request budget for abort recovery.
+    const keys = [packKey, packIndexKey(packKey), packRefsKey(packKey)];
+    countSubrequest("r2:delete-staged-pack");
+    await limiter.run("r2:delete-staged-pack", () => env.REPO_BUCKET.delete(keys));
+    log.debug("receive:staged-pack-deleted", { packKey, artifactCount: keys.length });
   }
 
-  if (failures.length > 0) {
-    throw new Error(`staged pack cleanup failed for ${failures.join(", ")}`);
-  }
-}
-
-export async function stagePackToR2(args: {
-  env: Env;
-  request: Request;
-  packStream: ReadableStream<Uint8Array>;
-  packKey: string;
-  bytesConsumed: number;
-  limiter: SubrequestLimiter;
-  countSubrequest(op: string, n?: number): void;
-  onProgress?: (message: string) => void;
-}): Promise<StagedPackUpload> {
-  const remainingLength = getRemainingBodyLength(args.request, args.bytesConsumed);
-  if (remainingLength !== undefined) {
-    return await stageKnownLengthPack({
-      env: args.env,
-      packKey: args.packKey,
-      expectedLength: remainingLength,
-      packStream: args.packStream,
-      limiter: args.limiter,
-      countSubrequest: args.countSubrequest,
-      onProgress: args.onProgress,
+  try {
+    const packBytes =
+      expectedLength === undefined
+        ? await stageMultipartPack(args, reader)
+        : await stageKnownLengthPack(args, reader, expectedLength);
+    log.debug("receive:pack-staged", {
+      packKey,
+      packBytes,
+      multipart: expectedLength === undefined,
     });
+    return { packKey, packBytes, cleanup };
+  } catch (error) {
+    await reader.cancel(error).catch((cancelError) => {
+      log.warn("receive:cancel-pack-failed", { packKey, error: String(cancelError) });
+    });
+    await cleanup().catch((cleanupError) => {
+      log.warn("receive:staged-pack-cleanup-failed", { packKey, error: String(cleanupError) });
+    });
+    throw error;
+  } finally {
+    reader.releaseLock();
   }
-
-  return await stageMultipartPack({
-    env: args.env,
-    packKey: args.packKey,
-    packStream: args.packStream,
-    limiter: args.limiter,
-    countSubrequest: args.countSubrequest,
-    onProgress: args.onProgress,
-  });
 }
 
 export async function deleteStagedPack(upload: StagedPackUpload | undefined): Promise<void> {

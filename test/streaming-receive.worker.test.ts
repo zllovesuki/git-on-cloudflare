@@ -1,30 +1,35 @@
 import { describe, expect, it } from "vitest";
 import { createExecutionContext } from "cloudflare:test";
 import { env, exports as workerExports } from "cloudflare:workers";
-import { concatChunks, flushPkt, pktLine } from "@/worker/git/core";
-import { computeOid, encodeGitObject } from "@/worker/git/core/objects";
+import type { Limiter } from "@/worker/git/operations/limits";
 import { handleStreamingReceivePackPOST } from "@/worker/git/receive/streamReceivePack";
-import { buildFetchBody } from "./util/fetch-protocol";
-import { buildAppendOnlyDelta, buildPack, zero40 } from "./util/git-pack";
-import { buildTreePayload } from "./util/packed-repo";
+import { flushPkt } from "@/worker/git/core/pktline";
+import { doPrefix, packIndexKey, packRefsKey, r2PackDirPrefix } from "@/worker/keys";
+import { postFetch, readFetchOids, readFetchPack } from "./util/fetch-protocol";
 import {
+  buildPack,
   callStubWithRetry,
   deleteLooseObjectCopies,
+  makeCommit,
+  postReceivePack,
   toRequestBody,
   uniqueRepoId,
+  zero40,
 } from "./util/test-helpers";
-import { lookupPushAuth, setupRepoForTests } from "./util/repoSeed";
+import { setupRepoForTests } from "./util/repoSeed";
 import { seedPackFirstRepo } from "./util/pack-first";
-import { doPrefix, packRefsKey, r2PackDirPrefix } from "@/worker/keys";
 import {
+  buildReceiveBody,
   buildStreamingReceiveBody,
   decodeReceiveSideband,
   decodeReportStatus,
-  promoteToStreaming,
+  expectReportStatus,
   pushStreamingUpdate,
 } from "./util/streaming-helpers";
 
-function streamBody(bytes: Uint8Array, chunkSize = 1024): ReadableStream<Uint8Array> {
+function streamBody(bytes: Uint8Array): ReadableStream<Uint8Array> {
+  // Keep the request chunked and split even the first command across reads.
+  const chunkSize = 64;
   return new ReadableStream<Uint8Array>({
     start(controller) {
       for (let offset = 0; offset < bytes.byteLength; offset += chunkSize) {
@@ -35,100 +40,254 @@ function streamBody(bytes: Uint8Array, chunkSize = 1024): ReadableStream<Uint8Ar
   });
 }
 
-function abortingStreamBody(
-  bytes: Uint8Array,
-  abortController: AbortController,
-  options?: {
-    chunkSize?: number;
-    abortAfterChunks?: number;
-  }
-): ReadableStream<Uint8Array> {
-  const chunkSize = options?.chunkSize ?? 256;
-  const abortAfterChunks = options?.abortAfterChunks ?? 1;
-  let offset = 0;
-  let emittedChunks = 0;
-
-  return new ReadableStream<Uint8Array>({
-    pull(controller) {
-      if (abortController.signal.aborted) {
-        const error = new Error("client aborted");
-        error.name = "AbortError";
-        controller.error(error);
-        return;
-      }
-      if (offset >= bytes.byteLength) {
-        controller.close();
-        return;
-      }
-
-      controller.enqueue(bytes.subarray(offset, offset + chunkSize));
-      offset += chunkSize;
-      emittedChunks++;
-
-      if (emittedChunks >= abortAfterChunks && !abortController.signal.aborted) {
-        abortController.abort();
-      }
-    },
-  });
+async function seedReceiveRepo(prefix: string) {
+  const owner = "o";
+  const repo = uniqueRepoId(prefix);
+  const { doName, cookieHeader } = await setupRepoForTests(env, owner, repo);
+  const seeded = await seedPackFirstRepo(doName);
+  const url = `https://example.com/${owner}/${repo}`;
+  return {
+    ...seeded,
+    owner,
+    repo,
+    repoId: doName,
+    cookieHeader,
+    url,
+    pushUrl: `${url}/git-receive-pack`,
+  };
 }
 
-async function listStagedReceivePacks(repoId: string): Promise<string[]> {
+async function listReceiveArtifacts(repoId: string): Promise<string[]> {
   const doId = env.REPO_DO.idFromName(repoId);
   const prefix = r2PackDirPrefix(doPrefix(doId.toString()));
   const listed = await env.REPO_BUCKET.list({ prefix });
   return listed.objects.map((object) => object.key).filter((key) => key.includes("/pack-rx-"));
 }
 
-function pushAuthFromUrl(url: string): string | undefined {
-  const match = /https?:\/\/[^/]+\/([^/]+)\/([^/]+)\/git-receive-pack/.exec(url);
-  return match ? lookupPushAuth(match[1]!, match[2]!) : undefined;
-}
-
-async function pushBody(
-  url: string,
-  body: Uint8Array,
-  options?: {
-    stream?: boolean;
-    authHeader?: string;
-  }
-): Promise<Response> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/x-git-receive-pack-request",
-  };
-  const auth = options?.authHeader ?? pushAuthFromUrl(url);
-  if (auth) headers.Authorization = auth;
-  return await workerExports.default.fetch(url, {
-    method: "POST",
-    headers,
-    body: options?.stream ? streamBody(body) : body,
-  } as any);
-}
-
 describe("streaming receive-pack", () => {
-  it("returns 499 when the request is already aborted before receive work starts", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-receive-aborted-start");
-    await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    await promoteToStreaming(owner, repo);
+  it("accepts Git's pre-upload flush probe without acquiring or consuming a receive lease", async () => {
+    const seeded = await seedReceiveRepo("push-probe");
+    const stub = seeded.getStub();
+    const begin = await stub.beginReceive();
+    if (!begin.ok) throw new Error("expected an available receive lease");
+    try {
+      const response = await postReceivePack(seeded.pushUrl, flushPkt());
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Content-Type")).toBe("application/x-git-receive-pack-result");
+      expect((await response.arrayBuffer()).byteLength).toBe(0);
+      expect((await postReceivePack(seeded.pushUrl, new TextEncoder().encode("0001"))).status).toBe(
+        400
+      );
+      expect(await listReceiveArtifacts(seeded.repoId)).toEqual([]);
+    } finally {
+      expect(await stub.abortReceive(begin.lease.token)).toBe(true);
+    }
+  });
 
+  it.each(["lost reply", "lost recovery reply", "failed dispatch"])(
+    "checks publication before cleanup after a %s",
+    async (failure) => {
+      const repoId = `o/${uniqueRepoId("stream-publication")}`;
+      const seeded = await seedPackFirstRepo(repoId);
+      const push = await buildStreamingReceiveBody({
+        parentOid: seeded.nextCommit.oid,
+        nextText: "new content\n",
+        commitMessage: "publish",
+        capabilities: "report-status",
+      });
+      const request = new Request(`https://example.com/${repoId}/git-receive-pack`, {
+        method: "POST",
+        body: streamBody(push.body),
+      });
+      const ctx = createExecutionContext();
+      const labels: string[] = [];
+      const limiter: Limiter = {
+        async run(label, fn) {
+          labels.push(label);
+          if (failure === "failed dispatch" && label === "do:finalize-receive") {
+            throw new Error("dispatch failed");
+          }
+          // Lose only the reply. The actual DO already ran its transaction.
+          const result = await fn();
+          if (
+            label === "do:finalize-receive" ||
+            (failure === "lost recovery reply" && label === "do:resolve-receive-publication")
+          ) {
+            throw new Error("reply lost");
+          }
+          return result;
+        },
+      };
+      const cacheCtx = { req: request, ctx, memo: { limiter, subreqBudget: 100 } };
+      const response = await handleStreamingReceivePackPOST(env, repoId, request, ctx, {
+        cacheCtx,
+      });
+      expect(labels.filter((label) => label.startsWith("do:"))).toEqual([
+        "do:begin-receive",
+        "do:finalize-receive",
+        "do:resolve-receive-publication",
+      ]);
+      expect(cacheCtx.memo.subreqBudget).toBe(100 - labels.length);
+      const refs = await callStubWithRetry(seeded.getStub, (stub) => stub.listRefs());
+      expect(await callStubWithRetry(seeded.getStub, (stub) => stub.getRepoActivity())).toBeNull();
+
+      if (failure === "failed dispatch") {
+        expect(response.status).toBe(500);
+        expect(refs).toEqual([{ name: "refs/heads/main", oid: seeded.nextCommit.oid }]);
+        expect(labels).toContain("r2:delete-staged-pack");
+        expect(await listReceiveArtifacts(repoId)).toEqual([]);
+        return;
+      }
+
+      expect(labels).not.toContain("r2:delete-staged-pack");
+      expect(refs).toEqual([{ name: "refs/heads/main", oid: push.commit.oid }]);
+      const catalog = await callStubWithRetry(seeded.getStub, (stub) =>
+        stub.getActivePackCatalog()
+      );
+      const received = catalog.find((row) => row.packKey.includes("/pack-rx-"));
+      if (!received) throw new Error("expected a committed receive pack");
+      const keys = [
+        received.packKey,
+        packIndexKey(received.packKey),
+        packRefsKey(received.packKey),
+      ];
+      expect(await listReceiveArtifacts(repoId)).toEqual(keys.sort());
+      if (failure === "lost recovery reply") {
+        expect(response.status).toBe(503);
+        expect(await response.text()).toContain("Check remote refs");
+      } else {
+        await expectReportStatus(response, ["unpack ok", "ok refs/heads/main"]);
+      }
+    }
+  );
+
+  it.each(["plain", "sideband"])(
+    "rejects every ref of a mixed stale batch in %s mode",
+    async (mode) => {
+      const seeded = await seedReceiveRepo("stream-mixed");
+      const capabilities =
+        mode === "plain" ? "report-status" : "report-status atomic side-band-64k";
+      const body = buildReceiveBody(
+        [
+          { oldOid: zero40(), newOid: seeded.nextCommit.oid, ref: "refs/heads/new" },
+          { oldOid: zero40(), newOid: seeded.baseCommit.oid, ref: "refs/heads/main" },
+        ],
+        undefined,
+        capabilities
+      );
+      const response = await postReceivePack(seeded.pushUrl, body);
+      expect(response.status).toBe(200);
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      const lines =
+        mode === "plain" ? decodeReportStatus(bytes) : decodeReceiveSideband(bytes).reportStatus;
+      expect(lines).toEqual([
+        "unpack ok",
+        "ng refs/heads/new atomic push failure",
+        "ng refs/heads/main stale old-oid",
+      ]);
+      expect(await callStubWithRetry(seeded.getStub, (stub) => stub.listRefs())).toEqual([
+        { name: "refs/heads/main", oid: seeded.nextCommit.oid },
+      ]);
+      expect(await callStubWithRetry(seeded.getStub, (stub) => stub.getRepoActivity())).toBeNull();
+      expect(await listReceiveArtifacts(seeded.repoId)).toEqual([]);
+    }
+  );
+
+  it.each(["plain", "sideband"])(
+    "signals preflight and connectivity rejections without report-status in %s mode",
+    async (mode) => {
+      const seeded = await seedReceiveRepo("stream-no-report");
+      const capabilities = mode === "plain" ? "quiet" : "side-band-64k quiet";
+      const commit = await makeCommit("f".repeat(40), "missing tree");
+      const pack = await buildPack([{ type: "commit", payload: commit.payload }]);
+      const main = { oldOid: seeded.nextCommit.oid, newOid: commit.oid, ref: "refs/heads/main" };
+      const cases = [
+        { command: { ...main, ref: "HEAD" }, reason: "invalid-ref" },
+        { command: { ...main, oldOid: zero40() }, reason: "stale old-oid" },
+        { command: main, reason: "missing-objects" },
+      ];
+      for (const { command, reason } of cases) {
+        const body = buildReceiveBody([command], pack, capabilities);
+        const response = await postReceivePack(seeded.pushUrl, body);
+        if (mode === "plain") {
+          expect(response.status).toBe(400);
+          expect(await response.text()).toBe(`${reason}\n`);
+        } else {
+          expect(response.status).toBe(200);
+          expect(decodeReceiveSideband(new Uint8Array(await response.arrayBuffer()))).toEqual({
+            progress: [],
+            reportStatus: [],
+            fatal: [`fatal: ${reason}\n`],
+          });
+        }
+      }
+      expect(await callStubWithRetry(seeded.getStub, (stub) => stub.listRefs())).toEqual([
+        { name: "refs/heads/main", oid: seeded.nextCommit.oid },
+      ]);
+      expect(await listReceiveArtifacts(seeded.repoId)).toEqual([]);
+    }
+  );
+
+  it("sends only the outer flush when quiet sideband omits report-status", async () => {
+    const seeded = await seedReceiveRepo("stream-quiet-no-status");
+    const body = buildReceiveBody(
+      [{ oldOid: seeded.nextCommit.oid, newOid: zero40(), ref: "refs/heads/main" }],
+      undefined,
+      "side-band-64k quiet"
+    );
+    const response = await postReceivePack(seeded.pushUrl, body);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("0000");
+    expect(await callStubWithRetry(seeded.getStub, (stub) => stub.listRefs())).toEqual([]);
+  });
+
+  it("releases a stalled upload when a quiet sideband client disconnects", async () => {
+    const repoId = `o/${uniqueRepoId("stream-cancel-quiet")}`;
+    const seeded = await seedPackFirstRepo(repoId);
+    const commands = buildReceiveBody(
+      [{ oldOid: seeded.nextCommit.oid, newOid: seeded.baseCommit.oid, ref: "refs/heads/main" }],
+      undefined,
+      "report-status side-band-64k quiet"
+    );
+    let cancelled = false;
+    const request = new Request(`https://example.com/${repoId}/git-receive-pack`, {
+      method: "POST",
+      body: new ReadableStream<Uint8Array>({
+        start(controller) {
+          // No EOF and no pack bytes. Cancellation has to wake the pending read.
+          controller.enqueue(commands);
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }),
+    });
+    const response = await handleStreamingReceivePackPOST(
+      env,
+      repoId,
+      request,
+      createExecutionContext()
+    );
+    if (!response.body) throw new Error("expected a sideband stream");
+    await response.body.cancel();
+    expect(cancelled).toBe(true);
+    expect(await callStubWithRetry(seeded.getStub, (stub) => stub.getRepoActivity())).toBeNull();
+    expect(await listReceiveArtifacts(repoId)).toEqual([]);
+  });
+
+  it("returns 499 without a lease for an already aborted request", async () => {
+    const repoId = `o/${uniqueRepoId("stream-receive-aborted-start")}`;
+    const seeded = await seedPackFirstRepo(repoId);
     const abortController = new AbortController();
     abortController.abort();
-
-    const body = concatChunks([
-      pktLine(
-        `${seeded.nextCommit.oid} ${seeded.nextCommit.oid} refs/heads/main\0 report-status ofs-delta agent=test\n`
-      ),
-      flushPkt(),
+    const body = buildReceiveBody([
+      { oldOid: seeded.nextCommit.oid, newOid: seeded.nextCommit.oid, ref: "refs/heads/main" },
     ]);
-    const request = new Request(`https://example.com/${owner}/${repo}/git-receive-pack`, {
+    const request = new Request(`https://example.com/${repoId}/git-receive-pack`, {
       method: "POST",
-      headers: { "Content-Type": "application/x-git-receive-pack-request" },
       body: toRequestBody(body),
       signal: abortController.signal,
     });
-
     const response = await handleStreamingReceivePackPOST(
       env,
       repoId,
@@ -136,541 +295,240 @@ describe("streaming receive-pack", () => {
       createExecutionContext()
     );
     expect(response.status).toBe(499);
-
-    const activity = await callStubWithRetry(seeded.getStub, (stub) => stub.getRepoActivity());
-    expect(activity).toBeNull();
-    expect(await listStagedReceivePacks(repoId)).toEqual([]);
+    expect(await callStubWithRetry(seeded.getStub, (stub) => stub.getRepoActivity())).toBeNull();
+    expect(await listReceiveArtifacts(repoId)).toEqual([]);
   });
 
-  it("streams a create push and fetch still works after deleting all loose copies", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-receive-create");
-    await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    await promoteToStreaming(owner, repo);
-
-    const author = "You <you@example.com> 0 +0000";
-    const blobPayload = new TextEncoder().encode("version three\n");
-    const blob = await encodeGitObject("blob", blobPayload);
-    const treePayload = buildTreePayload([{ mode: "100644", name: "README.md", oid: blob.oid }]);
-    const tree = await encodeGitObject("tree", treePayload);
-    const commitPayload = new TextEncoder().encode(
-      `tree ${tree.oid}\n` +
-        `parent ${seeded.nextCommit.oid}\n` +
-        `author ${author}\n` +
-        `committer ${author}\n\n` +
-        `third commit\n`
-    );
-    const commit = await encodeGitObject("commit", commitPayload);
-    const pack = await buildPack([
-      { type: "blob", payload: blobPayload },
-      { type: "tree", payload: treePayload },
-      { type: "commit", payload: commitPayload },
-    ]);
-    const body = concatChunks([
-      pktLine(
-        `${seeded.nextCommit.oid} ${commit.oid} refs/heads/main\0 report-status ofs-delta agent=test\n`
-      ),
-      flushPkt(),
-      pack,
-    ]);
-
-    const response = await pushBody(`https://example.com/${owner}/${repo}/git-receive-pack`, body, {
-      stream: true,
+  it("serves the pushed blob and incremental fetch after loose copies are removed", async () => {
+    const seeded = await seedReceiveRepo("stream-receive-create");
+    const push = await buildStreamingReceiveBody({
+      parentOid: seeded.nextCommit.oid,
+      nextText: "version three\n",
+      commitMessage: "third commit",
     });
-    expect(response.status).toBe(200);
-    expect(decodeReportStatus(new Uint8Array(await response.arrayBuffer()))).toContain(
-      "ok refs/heads/main"
-    );
-
+    const response = await postReceivePack(seeded.pushUrl, streamBody(push.body));
+    await expectReportStatus(response, ["unpack ok", "ok refs/heads/main"]);
     await deleteLooseObjectCopies(env, seeded.getStub, seeded.objectOids);
 
-    const rawResponse = await workerExports.default.fetch(
-      `https://example.com/${owner}/${repo}/raw?oid=${blob.oid}&name=README.md`
+    const raw = await workerExports.default.fetch(
+      `${seeded.url}/raw?oid=${push.blob.oid}&name=README.md`
     );
-    expect(rawResponse.status).toBe(200);
-    expect(await rawResponse.text()).toBe("version three\n");
+    expect(raw.status).toBe(200);
+    expect(await raw.text()).toBe("version three\n");
 
-    const fetchResponse = await workerExports.default.fetch(
-      `https://example.com/${owner}/${repo}/git-upload-pack`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-git-upload-pack-request",
-          "Git-Protocol": "version=2",
-        },
-        body: toRequestBody(
-          buildFetchBody({
-            wants: [commit.oid],
-            haves: [seeded.nextCommit.oid],
-            done: true,
-          })
-        ),
-      }
+    const fetch = await postFetch(seeded.repoId, {
+      wants: [push.commit.oid],
+      haves: [seeded.nextCommit.oid],
+      done: true,
+    });
+    const { pack } = await readFetchPack(fetch);
+    expect(await readFetchOids(pack)).toEqual(
+      [push.blob.oid, push.tree.oid, push.commit.oid].sort()
     );
-    expect(fetchResponse.status).toBe(200);
-    const fetchBytes = new Uint8Array(await fetchResponse.arrayBuffer());
-    expect(new TextDecoder().decode(fetchBytes.subarray(4, 13))).toBe("packfile\n");
   });
 
-  it("reports upload, scan, resolve, and final status over side-band-64k", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-receive-sideband");
-    await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    await promoteToStreaming(owner, repo);
-
-    const author = "You <you@example.com> 0 +0000";
-    const basePayload = new TextEncoder().encode("version two\n");
-    const suffix = new TextEncoder().encode("sideband progress\n");
-    const delta = buildAppendOnlyDelta(basePayload, suffix);
-    const blobPayload = new Uint8Array(basePayload.byteLength + suffix.byteLength);
-    blobPayload.set(basePayload, 0);
-    blobPayload.set(suffix, basePayload.byteLength);
-    const blobOid = await computeOid("blob", blobPayload);
-    const treePayload = buildTreePayload([{ mode: "100644", name: "README.md", oid: blobOid }]);
-    const tree = await encodeGitObject("tree", treePayload);
-    const commitPayload = new TextEncoder().encode(
-      `tree ${tree.oid}\n` +
-        `parent ${seeded.nextCommit.oid}\n` +
-        `author ${author}\n` +
-        `committer ${author}\n\n` +
-        `sideband progress\n`
-    );
-    const commit = await encodeGitObject("commit", commitPayload);
-    const pack = await buildPack([
-      { type: "ref-delta", baseOid: seeded.nextBlob.oid, delta },
-      { type: "tree", payload: treePayload },
-      { type: "commit", payload: commitPayload },
-    ]);
-
-    const response = await pushBody(
-      `https://example.com/${owner}/${repo}/git-receive-pack`,
-      concatChunks([
-        pktLine(
-          `${seeded.nextCommit.oid} ${commit.oid} refs/heads/main\0 report-status side-band-64k ofs-delta agent=test\n`
-        ),
-        flushPkt(),
-        pack,
-      ]),
-      { stream: true }
-    );
+  it("reports upload, scan, delta resolution, and index writes on sideband 2", async () => {
+    const seeded = await seedReceiveRepo("stream-receive-sideband");
+    const push = await buildStreamingReceiveBody({
+      parentOid: seeded.nextCommit.oid,
+      nextText: "sideband progress\n",
+      commitMessage: "sideband progress",
+      capabilities: "report-status side-band-64k ofs-delta agent=test",
+      deltaBase: { oid: seeded.nextBlob.oid, payload: new TextEncoder().encode("version two\n") },
+    });
+    const response = await postReceivePack(seeded.pushUrl, streamBody(push.body));
     expect(response.status).toBe(200);
-
     const decoded = decodeReceiveSideband(new Uint8Array(await response.arrayBuffer()));
-    expect(decoded.progress.some((line) => line.includes("Uploading pack to object storage"))).toBe(
-      true
-    );
-    expect(decoded.progress.some((line) => line.includes("Scanning pack objects"))).toBe(true);
-    expect(decoded.progress.some((line) => line.includes("Resolving deltas"))).toBe(true);
-    expect(decoded.progress.some((line) => line.includes("Writing pack index"))).toBe(true);
-    expect(decoded.progress.some((line) => line.includes("Writing pack reference index"))).toBe(
-      true
-    );
-    expect(decoded.reportStatus).toContain("ok refs/heads/main");
+    const progress = decoded.progress.join("");
+    expect(progress).toContain("Uploading pack to object storage");
+    expect(progress).toContain("Scanning pack objects");
+    expect(progress).toContain("Resolving deltas");
+    expect(progress).toContain("Writing pack index");
+    expect(progress).toContain("Writing pack reference index");
+    expect(decoded.reportStatus).toEqual(["unpack ok", "ok refs/heads/main"]);
     expect(decoded.fatal).toEqual([]);
 
     const catalog = await callStubWithRetry(seeded.getStub, (stub) => stub.getActivePackCatalog());
     const receivedPack = catalog.find((row) => row.packKey.includes("/pack-rx-"));
-    expect(receivedPack).toBeTruthy();
-    await expect(env.REPO_BUCKET.head(packRefsKey(receivedPack!.packKey))).resolves.toBeTruthy();
+    if (!receivedPack) throw new Error("expected a committed receive pack");
+    await expect(env.REPO_BUCKET.head(packRefsKey(receivedPack.packKey))).resolves.toBeTruthy();
   });
 
-  it("suppresses side-band progress when the client requests quiet", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-receive-sideband-quiet");
-    await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    await promoteToStreaming(owner, repo);
-
+  it("keeps the final status and suppresses progress for quiet sideband", async () => {
+    const seeded = await seedReceiveRepo("stream-receive-sideband-quiet");
     const push = await buildStreamingReceiveBody({
       parentOid: seeded.nextCommit.oid,
       nextText: "quiet progress\n",
       commitMessage: "quiet progress",
       capabilities: "report-status side-band-64k quiet ofs-delta agent=test",
     });
-
-    const response = await pushBody(
-      `https://example.com/${owner}/${repo}/git-receive-pack`,
-      push.body,
-      {
-        stream: true,
-      }
-    );
+    const response = await postReceivePack(seeded.pushUrl, streamBody(push.body));
     expect(response.status).toBe(200);
-
-    const decoded = decodeReceiveSideband(new Uint8Array(await response.arrayBuffer()));
-    expect(decoded.progress).toEqual([]);
-    expect(decoded.reportStatus).toContain("ok refs/heads/main");
-    expect(decoded.fatal).toEqual([]);
-  });
-
-  it("handles delete-only pushes in streaming mode", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-receive-delete");
-    const seededRepo = await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    await promoteToStreaming(owner, repo);
-
-    const author = "You <you@example.com> 0 +0000";
-    const blobPayload = new TextEncoder().encode("feature branch\n");
-    const blob = await encodeGitObject("blob", blobPayload);
-    const treePayload = buildTreePayload([{ mode: "100644", name: "README.md", oid: blob.oid }]);
-    const tree = await encodeGitObject("tree", treePayload);
-    const commitPayload = new TextEncoder().encode(
-      `tree ${tree.oid}\n` +
-        `parent ${seeded.nextCommit.oid}\n` +
-        `author ${author}\n` +
-        `committer ${author}\n\n` +
-        `feature commit\n`
-    );
-    const commit = await encodeGitObject("commit", commitPayload);
-    const createPack = await buildPack([
-      { type: "blob", payload: blobPayload },
-      { type: "tree", payload: treePayload },
-      { type: "commit", payload: commitPayload },
-    ]);
-
-    const createResponse = await pushBody(
-      `https://example.com/${owner}/${repo}/git-receive-pack`,
-      concatChunks([
-        pktLine(
-          `${zero40()} ${commit.oid} refs/heads/feature\0 report-status ofs-delta agent=test\n`
-        ),
-        flushPkt(),
-        createPack,
-      ])
-    );
-    expect(createResponse.status).toBe(200);
-
-    const deleteResponse = await pushBody(
-      `https://example.com/${owner}/${repo}/git-receive-pack`,
-      concatChunks([
-        pktLine(`${commit.oid} ${zero40()} refs/heads/feature\0 report-status\n`),
-        flushPkt(),
-      ])
-    );
-    expect(deleteResponse.status).toBe(200);
-    expect(decodeReportStatus(new Uint8Array(await deleteResponse.arrayBuffer()))).toContain(
-      "ok refs/heads/feature"
-    );
-
-    const refsResponse = await workerExports.default.fetch(
-      `https://example.com/${owner}/${repo}/admin/refs`,
-      { headers: { Cookie: seededRepo.cookieHeader } }
-    );
-    const refs = (await refsResponse.json()) as Array<{ name: string; oid: string }>;
-    expect(refs.find((ref) => ref.name === "refs/heads/feature")).toBeUndefined();
-  });
-
-  it("rejects stale old-oids and leaves no staged receive packs behind", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-receive-stale");
-    await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    await promoteToStreaming(owner, repo);
-
-    const author = "You <you@example.com> 0 +0000";
-    const blobPayload = new TextEncoder().encode("stale branch\n");
-    const blob = await encodeGitObject("blob", blobPayload);
-    const treePayload = buildTreePayload([{ mode: "100644", name: "README.md", oid: blob.oid }]);
-    const tree = await encodeGitObject("tree", treePayload);
-    const commitPayload = new TextEncoder().encode(
-      `tree ${tree.oid}\n` +
-        `parent ${seeded.nextCommit.oid}\n` +
-        `author ${author}\n` +
-        `committer ${author}\n\n` +
-        `stale commit\n`
-    );
-    const commit = await encodeGitObject("commit", commitPayload);
-    const pack = await buildPack([
-      { type: "blob", payload: blobPayload },
-      { type: "tree", payload: treePayload },
-      { type: "commit", payload: commitPayload },
-    ]);
-
-    const response = await pushBody(
-      `https://example.com/${owner}/${repo}/git-receive-pack`,
-      concatChunks([
-        pktLine(`${zero40()} ${commit.oid} refs/heads/main\0 report-status ofs-delta agent=test\n`),
-        flushPkt(),
-        pack,
-      ]),
-      { stream: true }
-    );
-    expect(response.status).toBe(200);
-    const lines = decodeReportStatus(new Uint8Array(await response.arrayBuffer()));
-    expect(lines.some((line) => line.startsWith("ng refs/heads/main stale old-oid"))).toBe(true);
-    expect(await listStagedReceivePacks(repoId)).toEqual([]);
-  });
-
-  it("accepts thin packs with active external bases, rejects missing ones, and clears the receive lease after failure", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-receive-thin");
-    await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    await promoteToStreaming(owner, repo);
-
-    const author = "You <you@example.com> 0 +0000";
-    const basePayload = new TextEncoder().encode("version two\n");
-    const suffix = new TextEncoder().encode("delta tail\n");
-    const delta = buildAppendOnlyDelta(basePayload, suffix);
-    const blobPayload = new Uint8Array(basePayload.byteLength + suffix.byteLength);
-    blobPayload.set(basePayload, 0);
-    blobPayload.set(suffix, basePayload.byteLength);
-    const blobOid = await computeOid("blob", blobPayload);
-    const treePayload = buildTreePayload([{ mode: "100644", name: "README.md", oid: blobOid }]);
-    const tree = await encodeGitObject("tree", treePayload);
-    const commitPayload = new TextEncoder().encode(
-      `tree ${tree.oid}\n` +
-        `parent ${seeded.nextCommit.oid}\n` +
-        `author ${author}\n` +
-        `committer ${author}\n\n` +
-        `thin commit\n`
-    );
-    const commit = await encodeGitObject("commit", commitPayload);
-    const goodPack = await buildPack([
-      { type: "ref-delta", baseOid: seeded.nextBlob.oid, delta },
-      { type: "tree", payload: treePayload },
-      { type: "commit", payload: commitPayload },
-    ]);
-
-    const goodResponse = await pushBody(
-      `https://example.com/${owner}/${repo}/git-receive-pack`,
-      concatChunks([
-        pktLine(
-          `${seeded.nextCommit.oid} ${commit.oid} refs/heads/main\0 report-status ofs-delta agent=test\n`
-        ),
-        flushPkt(),
-        goodPack,
-      ])
-    );
-    expect(goodResponse.status).toBe(200);
-    expect(decodeReportStatus(new Uint8Array(await goodResponse.arrayBuffer()))).toContain(
-      "ok refs/heads/main"
-    );
-    const packKeysBeforeBadPush = await listStagedReceivePacks(repoId);
-
-    const badTreePayload = buildTreePayload([
-      { mode: "100644", name: "README.md", oid: "ab".repeat(20) },
-    ]);
-    const badTree = await encodeGitObject("tree", badTreePayload);
-    const badCommitPayload = new TextEncoder().encode(
-      `tree ${badTree.oid}\n` +
-        `parent ${commit.oid}\n` +
-        `author ${author}\n` +
-        `committer ${author}\n\n` +
-        `bad thin commit\n`
-    );
-    const badCommit = await encodeGitObject("commit", badCommitPayload);
-    const missingBasePack = await buildPack([
-      {
-        type: "ref-delta",
-        baseOid: "cd".repeat(20),
-        delta: buildAppendOnlyDelta(
-          new TextEncoder().encode("base\n"),
-          new TextEncoder().encode("missing\n")
-        ),
-      },
-      { type: "tree", payload: badTreePayload },
-      { type: "commit", payload: badCommitPayload },
-    ]);
-
-    const badResponse = await pushBody(
-      `https://example.com/${owner}/${repo}/git-receive-pack`,
-      concatChunks([
-        pktLine(
-          `${commit.oid} ${badCommit.oid} refs/heads/main\0 report-status ofs-delta agent=test\n`
-        ),
-        flushPkt(),
-        missingBasePack,
-      ]),
-      { stream: true }
-    );
-    expect(badResponse.status).toBe(400);
-    expect(await listStagedReceivePacks(repoId)).toEqual(packKeysBeforeBadPush);
-
-    const activityAfterBadPush = await callStubWithRetry(seeded.getStub, (stub) =>
-      stub.getRepoActivity()
-    );
-    expect(activityAfterBadPush).toBeNull();
-
-    const retryPush = await pushStreamingUpdate(owner, repo, commit.oid, "cleanup retry\n");
-    expect(retryPush.commitOid).not.toBe(commit.oid);
-  });
-
-  it("returns unpack error over side-band-64k when resolve fails after streaming has started", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-receive-sideband-failure");
-    await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    await promoteToStreaming(owner, repo);
-
-    const author = "You <you@example.com> 0 +0000";
-    const badTreePayload = buildTreePayload([
-      { mode: "100644", name: "README.md", oid: "ab".repeat(20) },
-    ]);
-    const badTree = await encodeGitObject("tree", badTreePayload);
-    const badCommitPayload = new TextEncoder().encode(
-      `tree ${badTree.oid}\n` +
-        `parent ${seeded.nextCommit.oid}\n` +
-        `author ${author}\n` +
-        `committer ${author}\n\n` +
-        `bad sideband commit\n`
-    );
-    const badCommit = await encodeGitObject("commit", badCommitPayload);
-    const missingBasePack = await buildPack([
-      {
-        type: "ref-delta",
-        baseOid: "cd".repeat(20),
-        delta: buildAppendOnlyDelta(
-          new TextEncoder().encode("base\n"),
-          new TextEncoder().encode("missing\n")
-        ),
-      },
-      { type: "tree", payload: badTreePayload },
-      { type: "commit", payload: badCommitPayload },
-    ]);
-
-    const response = await pushBody(
-      `https://example.com/${owner}/${repo}/git-receive-pack`,
-      concatChunks([
-        pktLine(
-          `${seeded.nextCommit.oid} ${badCommit.oid} refs/heads/main\0 report-status side-band-64k ofs-delta agent=test\n`
-        ),
-        flushPkt(),
-        missingBasePack,
-      ]),
-      { stream: true }
-    );
-    expect(response.status).toBe(200);
-
-    const decoded = decodeReceiveSideband(new Uint8Array(await response.arrayBuffer()));
-    expect(decoded.progress.some((line) => line.includes("Uploading pack to object storage"))).toBe(
-      true
-    );
-    expect(decoded.reportStatus.some((line) => line.startsWith("unpack error"))).toBe(true);
-    expect(decoded.reportStatus.some((line) => line.startsWith("ng refs/heads/main"))).toBe(true);
-    expect(await listStagedReceivePacks(repoId)).toEqual([]);
-
-    const activity = await callStubWithRetry(seeded.getStub, (stub) => stub.getRepoActivity());
-    expect(activity).toBeNull();
-  });
-
-  it("returns 499 and cleans up when the request aborts during the streaming upload", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-receive-abort-upload");
-    await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    await promoteToStreaming(owner, repo);
-
-    const author = "You <you@example.com> 0 +0000";
-    const blobPayload = new TextEncoder().encode("aborted upload\n");
-    const blob = await encodeGitObject("blob", blobPayload);
-    const treePayload = buildTreePayload([{ mode: "100644", name: "README.md", oid: blob.oid }]);
-    const tree = await encodeGitObject("tree", treePayload);
-    const commitPayload = new TextEncoder().encode(
-      `tree ${tree.oid}\n` +
-        `parent ${seeded.nextCommit.oid}\n` +
-        `author ${author}\n` +
-        `committer ${author}\n\n` +
-        `aborted upload\n`
-    );
-    const commit = await encodeGitObject("commit", commitPayload);
-    const pack = await buildPack([
-      { type: "blob", payload: blobPayload },
-      { type: "tree", payload: treePayload },
-      { type: "commit", payload: commitPayload },
-    ]);
-    const body = concatChunks([
-      pktLine(
-        `${seeded.nextCommit.oid} ${commit.oid} refs/heads/main\0 report-status ofs-delta agent=test\n`
-      ),
-      flushPkt(),
-      pack,
-    ]);
-
-    const abortController = new AbortController();
-    const request = new Request(`https://example.com/${owner}/${repo}/git-receive-pack`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-git-receive-pack-request" },
-      body: abortingStreamBody(body, abortController),
-      signal: abortController.signal,
+    expect(decodeReceiveSideband(new Uint8Array(await response.arrayBuffer()))).toEqual({
+      progress: [],
+      reportStatus: ["unpack ok", "ok refs/heads/main"],
+      fatal: [],
     });
+  });
 
-    const response = await handleStreamingReceivePackPOST(
-      env,
-      repoId,
-      request,
-      createExecutionContext()
+  it("deletes the requested branch without uploading another pack", async () => {
+    const seeded = await seedReceiveRepo("stream-receive-delete");
+    const ref = "refs/heads/feature";
+    const create = await buildStreamingReceiveBody({
+      ref,
+      oldOid: zero40(),
+      parentOid: seeded.nextCommit.oid,
+      nextText: "feature branch\n",
+      commitMessage: "feature commit",
+    });
+    const created = await postReceivePack(seeded.pushUrl, create.body);
+    await expectReportStatus(created, ["unpack ok", `ok ${ref}`]);
+    const before = await listReceiveArtifacts(seeded.repoId);
+
+    const deletion = buildReceiveBody([{ oldOid: create.commit.oid, newOid: zero40(), ref }]);
+    const deleted = await postReceivePack(seeded.pushUrl, deletion);
+    await expectReportStatus(deleted, ["unpack ok", `ok ${ref}`]);
+    expect(await listReceiveArtifacts(seeded.repoId)).toEqual(before);
+    const refs = await workerExports.default.fetch(`${seeded.url}/admin/refs`, {
+      headers: { Cookie: seeded.cookieHeader },
+    });
+    expect(refs.status).toBe(200);
+    expect(await refs.json()).toEqual([{ name: "refs/heads/main", oid: seeded.nextCommit.oid }]);
+  });
+
+  it("rejects a stale old OID before staging an otherwise valid pack", async () => {
+    const seeded = await seedReceiveRepo("stream-receive-stale");
+    const push = await buildStreamingReceiveBody({
+      oldOid: zero40(),
+      parentOid: seeded.nextCommit.oid,
+      nextText: "stale branch\n",
+      commitMessage: "stale commit",
+    });
+    const response = await postReceivePack(seeded.pushUrl, streamBody(push.body));
+    await expectReportStatus(response, ["unpack ok", "ng refs/heads/main stale old-oid"]);
+    expect(await listReceiveArtifacts(seeded.repoId)).toEqual([]);
+  });
+
+  it("uses an active thin-pack base and permits a retry after a missing base", async () => {
+    const seeded = await seedReceiveRepo("stream-receive-thin");
+    const good = await buildStreamingReceiveBody({
+      parentOid: seeded.nextCommit.oid,
+      nextText: "delta tail\n",
+      commitMessage: "thin commit",
+      deltaBase: { oid: seeded.nextBlob.oid, payload: new TextEncoder().encode("version two\n") },
+    });
+    const accepted = await postReceivePack(seeded.pushUrl, good.body);
+    await expectReportStatus(accepted, ["unpack ok", "ok refs/heads/main"]);
+    const before = await listReceiveArtifacts(seeded.repoId);
+
+    const missing = await buildStreamingReceiveBody({
+      parentOid: good.commit.oid,
+      nextText: "missing\n",
+      commitMessage: "bad thin commit",
+      deltaBase: { oid: "cd".repeat(20), payload: new TextEncoder().encode("base\n") },
+    });
+    const rejected = await postReceivePack(seeded.pushUrl, streamBody(missing.body));
+    expect(rejected.status).toBe(400);
+    expect(await rejected.text()).toContain("1 objects could not be resolved");
+    expect(await listReceiveArtifacts(seeded.repoId)).toEqual(before);
+    expect(await callStubWithRetry(seeded.getStub, (stub) => stub.getRepoActivity())).toBeNull();
+
+    const retry = await pushStreamingUpdate(
+      seeded.owner,
+      seeded.repo,
+      good.commit.oid,
+      "cleanup retry\n"
     );
+    expect(retry.commitOid).not.toBe(good.commit.oid);
+  });
+
+  it("reports a missing thin-pack base over sideband after upload progress", async () => {
+    const seeded = await seedReceiveRepo("stream-receive-sideband-failure");
+    const missing = await buildStreamingReceiveBody({
+      parentOid: seeded.nextCommit.oid,
+      nextText: "missing\n",
+      commitMessage: "bad sideband commit",
+      capabilities: "report-status side-band-64k ofs-delta agent=test",
+      deltaBase: { oid: "cd".repeat(20), payload: new TextEncoder().encode("base\n") },
+    });
+    const response = await postReceivePack(seeded.pushUrl, streamBody(missing.body));
+    expect(response.status).toBe(200);
+    const decoded = decodeReceiveSideband(new Uint8Array(await response.arrayBuffer()));
+    expect(decoded.progress.join("")).toContain("Uploading pack to object storage");
+    expect(decoded.reportStatus).toEqual([
+      "unpack error Error: resolve: 1 objects could not be resolved",
+      "ng refs/heads/main unpack-failed",
+    ]);
+    expect(decoded.fatal).toEqual([]);
+    expect(await listReceiveArtifacts(seeded.repoId)).toEqual([]);
+    expect(await callStubWithRetry(seeded.getStub, (stub) => stub.getRepoActivity())).toBeNull();
+  });
+
+  it("returns 499 and releases the lease when the client aborts after uploading a part", async () => {
+    const seeded = await seedReceiveRepo("stream-receive-abort-upload");
+    const push = await buildStreamingReceiveBody({
+      parentOid: seeded.nextCommit.oid,
+      nextText: "aborted upload\n",
+      commitMessage: "aborted upload",
+    });
+    // Trigger the abort at the actual R2 call, independently of how quickly
+    // workerd pulls the request body or opens the receive lease.
+    const abort = new AbortController();
+    const limiter: Limiter = {
+      async run(label, fn) {
+        const result = await fn();
+        if (label === "r2:upload-pack-part") abort.abort();
+        return result;
+      },
+    };
+    const request = new Request(seeded.pushUrl, {
+      method: "POST",
+      body: streamBody(push.body),
+      signal: abort.signal,
+    });
+    const ctx = createExecutionContext();
+    const response = await handleStreamingReceivePackPOST(env, seeded.repoId, request, ctx, {
+      cacheCtx: { req: request, ctx, memo: { limiter } },
+    });
+    expect(abort.signal.aborted).toBe(true);
     expect(response.status).toBe(499);
-    expect(await listStagedReceivePacks(repoId)).toEqual([]);
+    expect(await listReceiveArtifacts(seeded.repoId)).toEqual([]);
+    expect(await callStubWithRetry(seeded.getStub, (stub) => stub.getRepoActivity())).toBeNull();
 
-    const activity = await callStubWithRetry(seeded.getStub, (stub) => stub.getRepoActivity());
-    expect(activity).toBeNull();
-
-    const retryPush = await pushStreamingUpdate(
-      owner,
-      repo,
+    const retry = await pushStreamingUpdate(
+      seeded.owner,
+      seeded.repo,
       seeded.nextCommit.oid,
       "after abort\n"
     );
-    expect(retryPush.commitOid).not.toBe(seeded.nextCommit.oid);
+    expect(retry.commitOid).not.toBe(seeded.nextCommit.oid);
   });
 
-  it("returns 503 when a streaming receive lease is already active", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-receive-busy");
-    await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    await promoteToStreaming(owner, repo);
-
-    const begin = await callStubWithRetry<any>(seeded.getStub, (stub) => stub.beginReceive());
-    if (!begin.ok) {
-      throw new Error("expected test receive lease to be granted");
+  it("tells a competing push to retry in ten seconds", async () => {
+    const seeded = await seedReceiveRepo("stream-receive-busy");
+    const begin = await callStubWithRetry(
+      seeded.getStub,
+      async (stub) => await stub.beginReceive()
+    );
+    if (!begin.ok) throw new Error("expected test receive lease to be granted");
+    try {
+      const body = buildReceiveBody([
+        { oldOid: zero40(), newOid: seeded.nextCommit.oid, ref: "refs/heads/topic" },
+      ]);
+      const response = await postReceivePack(seeded.pushUrl, body);
+      expect(response.status).toBe(503);
+      expect(response.headers.get("Retry-After")).toBe("10");
+    } finally {
+      await callStubWithRetry(seeded.getStub, (stub) => stub.abortReceive(begin.lease.token));
     }
-
-    const response = await pushBody(
-      `https://example.com/${owner}/${repo}/git-receive-pack`,
-      concatChunks([
-        pktLine(`${zero40()} ${seeded.nextCommit.oid} refs/heads/main\0 report-status\n`),
-        flushPkt(),
-      ])
-    );
-    expect(response.status).toBe(503);
-    expect(response.headers.get("Retry-After")).toBe("10");
-
-    await callStubWithRetry(seeded.getStub, (stub) => stub.abortReceive(begin.lease.token));
   });
 
-  it("rejects invalid refs without leaving staged receive packs behind", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-receive-invalid-ref");
-    await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    await seedPackFirstRepo(repoId);
-    await promoteToStreaming(owner, repo);
-
-    const response = await pushBody(
-      `https://example.com/${owner}/${repo}/git-receive-pack`,
-      concatChunks([
-        pktLine(`${zero40()} ${"a".repeat(40)} HEAD\0 report-status ofs-delta agent=test\n`),
-        flushPkt(),
-      ])
-    );
-    expect(response.status).toBe(200);
-    const lines = decodeReportStatus(new Uint8Array(await response.arrayBuffer()));
-    expect(lines.some((line) => line.startsWith("unpack error invalid-ref"))).toBe(true);
-    expect(await listStagedReceivePacks(repoId)).toEqual([]);
+  it("releases the lease without staging a pack for an invalid ref", async () => {
+    const seeded = await seedReceiveRepo("stream-receive-invalid-ref");
+    const body = buildReceiveBody([{ oldOid: zero40(), newOid: "a".repeat(40), ref: "HEAD" }]);
+    const response = await postReceivePack(seeded.pushUrl, body);
+    await expectReportStatus(response, ["unpack error invalid-ref", "ng HEAD invalid"]);
+    expect(await listReceiveArtifacts(seeded.repoId)).toEqual([]);
+    expect(await callStubWithRetry(seeded.getStub, (stub) => stub.getRepoActivity())).toBeNull();
   });
 });

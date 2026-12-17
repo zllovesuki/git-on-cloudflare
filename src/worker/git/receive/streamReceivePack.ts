@@ -1,30 +1,21 @@
 import type { CacheContext } from "@/worker/cache";
 import type { Logger } from "@/worker/common/logger";
-import type { RepoDurableObject } from "@/worker/do";
-import type { PackCatalogRow } from "@/worker/do/repo/db/schema";
-import type { ReceiveStatus } from "@/worker/git/operations/validation";
 
-import { clientAbortedResponse, createLogger, getRepoStub } from "@/worker/common";
-import {
-  MAX_SIMULTANEOUS_CONNECTIONS,
-  SubrequestLimiter,
-  countSubrequest,
-} from "@/worker/git/operations/limits";
+import { bytesEqual, clientAbortedResponse, createLogger, getRepoStub } from "@/worker/common";
+import { FLUSH, flushPkt } from "@/worker/git/core/pktline";
+import { countSubrequest, getLimiter } from "@/worker/git/operations/limits";
 import { isValidRefName, validateReceiveCommands } from "@/worker/git/operations/validation";
-import { logOnce } from "@/worker/git/object-store/support";
-import { executeReceivePipeline, ReceivePipelineHttpError } from "./pipeline";
+import { ensureMemo, logOnce } from "@/worker/git/object-store/support";
+import {
+  cleanupFailedReceive,
+  executeReceivePipeline,
+  type ExecuteReceivePipelineArgs,
+  ReceivePipelineHttpError,
+} from "./pipeline";
 import { readPktSectionStream } from "./pktSectionStream";
-import {
-  parseReceiveRequest,
-  type ParsedReceiveRequest,
-  type ReceiveCommandList,
-  type ReceiveNegotiatedCapabilities,
-} from "./request";
-import {
-  buildReceiveResultResponse,
-  ReceiveSidebandWriter,
-  type ReceiveResponseMode,
-} from "./response";
+import { getRemainingBodyLength } from "./r2Upload";
+import { parseReceiveRequest, type ReceiveNegotiatedCapabilities } from "./request";
+import { buildReceiveResultResponse, ReceiveSidebandWriter } from "./response";
 import {
   buildReceiveReportStatus,
   buildReceiveUnpackFailureReport,
@@ -32,9 +23,6 @@ import {
   throwIfReceiveAborted,
 } from "./support";
 
-const RECEIVE_SUBREQUEST_BUDGET = 5_000;
-
-type RepoStub = DurableObjectStub<RepoDurableObject>;
 type RepoStateChangeHandler = (change: {
   changed: boolean;
   empty: boolean;
@@ -51,32 +39,6 @@ function logReceiveEnd(log: Logger, status: number, extra?: Record<string, unkno
   log.info("receive:end", { status, ...extra });
 }
 
-function buildReceiveCacheContext(
-  request: Request,
-  ctx: ExecutionContext,
-  repoId: string
-): { cacheCtx: CacheContext; limiter: SubrequestLimiter } {
-  const limiter = new SubrequestLimiter(MAX_SIMULTANEOUS_CONNECTIONS);
-  return {
-    cacheCtx: {
-      req: request,
-      ctx,
-      memo: {
-        repoId,
-        limiter,
-        subreqBudget: RECEIVE_SUBREQUEST_BUDGET,
-      },
-    },
-    limiter,
-  };
-}
-
-function selectReceiveResponseMode(
-  capabilities: ReceiveNegotiatedCapabilities
-): ReceiveResponseMode {
-  return capabilities.sideBand64k ? "side-band-64k" : "plain";
-}
-
 function scheduleRepoStateChange(
   ctx: ExecutionContext,
   onRepoStateChanged: RepoStateChangeHandler | undefined,
@@ -87,35 +49,6 @@ function scheduleRepoStateChange(
 ): void {
   if (!onRepoStateChanged || !change.changed) return;
   ctx.waitUntil(Promise.resolve().then(() => onRepoStateChanged(change)));
-}
-
-function buildInvalidRefResponse(args: {
-  mode: ReceiveResponseMode;
-  commands: ReceiveCommandList;
-}): Response {
-  return buildReceiveResultResponse({
-    mode: args.mode,
-    reportStatusBody: buildReceiveUnpackFailureReport(args.commands, "invalid-ref", "invalid"),
-    changed: false,
-    empty: false,
-  });
-}
-
-function buildPreflightConflictResponse(args: {
-  mode: ReceiveResponseMode;
-  commands: ReceiveCommandList;
-  statuses: ReceiveStatus[];
-}): Response {
-  return buildReceiveResultResponse({
-    mode: args.mode,
-    reportStatusBody: buildReceiveReportStatus({
-      unpackOk: true,
-      commands: args.commands,
-      statuses: args.statuses,
-    }),
-    changed: false,
-    empty: false,
-  });
 }
 
 function getErrorStatus(error: unknown): number {
@@ -140,84 +73,70 @@ function getErrorStatus(error: unknown): number {
   return 500;
 }
 
-function createSidebandReceiveResponse(args: {
-  env: Env;
-  repoId: string;
-  request: Request;
-  ctx: ExecutionContext;
-  stub: RepoStub;
-  log: Logger;
-  cacheCtx: CacheContext;
-  limiter: SubrequestLimiter;
-  leaseToken: string;
-  activeCatalog: PackCatalogRow[];
-  commands: ParsedReceiveRequest["commands"];
-  capabilities: ReceiveNegotiatedCapabilities;
-  packStream: ReadableStream<Uint8Array>;
-  bytesConsumed: number;
-  onRepoStateChanged?: RepoStateChangeHandler | undefined;
-}): Response {
-  const responseStream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const writer = new ReceiveSidebandWriter(controller);
-      const onProgress = args.capabilities.quiet
-        ? undefined
-        : (message: string) => writer.progress(message);
-      let closed = false;
-      const close = () => {
-        if (closed) return;
-        closed = true;
-        controller.close();
-      };
+function createSidebandReceiveResponse(
+  args: ExecuteReceivePipelineArgs,
+  capabilities: ReceiveNegotiatedCapabilities,
+  disconnect: AbortController,
+  onRepoStateChanged?: RepoStateChangeHandler
+): Response {
+  async function streamResult(controller: ReadableStreamDefaultController<Uint8Array>) {
+    const writer = new ReceiveSidebandWriter(controller);
+    const onProgress = capabilities.quiet
+      ? undefined
+      : (message: string) => {
+          if (!args.signal.aborted) writer.progress(message);
+        };
 
-      try {
-        const result = await executeReceivePipeline({
-          env: args.env,
-          repoId: args.repoId,
-          request: args.request,
-          ctx: args.ctx,
-          packStream: args.packStream,
-          bytesConsumed: args.bytesConsumed,
-          stub: args.stub,
-          leaseToken: args.leaseToken,
-          activeCatalog: args.activeCatalog,
-          commands: args.commands,
-          log: args.log,
-          cacheCtx: args.cacheCtx,
-          limiter: args.limiter,
-          countSubrequest: (op, n = 1) => countReceiveSubrequest(args.cacheCtx, args.log, op, n),
-          onProgress,
-        });
+    try {
+      const result = await executeReceivePipeline({ ...args, onProgress });
 
-        scheduleRepoStateChange(args.ctx, args.onRepoStateChanged, {
-          changed: result.changed,
-          empty: result.empty,
-        });
-        writer.reportStatus(result.reportStatusBody);
-        logReceiveEnd(args.log, 200, {
-          changed: result.changed,
-          empty: result.empty,
-          packKey: result.packKey,
-          packBytes: result.packBytes,
-        });
-      } catch (error) {
-        if (isReceiveAbort(args.request, error)) {
-          logReceiveEnd(args.log, 499, { reason: "client-aborted" });
-          close();
-          return;
-        }
-
-        args.log.error("receive:error", { error: String(error) });
-        writer.reportStatus(
-          buildReceiveUnpackFailureReport(
-            args.commands,
-            error instanceof ReceivePipelineHttpError ? error.message : String(error)
-          )
+      scheduleRepoStateChange(args.ctx, onRepoStateChanged, {
+        changed: result.changed,
+        empty: result.empty,
+      });
+      if (!disconnect.signal.aborted) {
+        writer.finish(
+          capabilities.reportStatus ? result.reportStatusBody : undefined,
+          result.rejection
         );
-        logReceiveEnd(args.log, 200, { reason: "sideband-unpack-error" });
-      } finally {
-        close();
       }
+      logReceiveEnd(args.log, 200, {
+        changed: result.changed,
+        empty: result.empty,
+        packKey: result.packKey,
+        packBytes: result.packBytes,
+      });
+    } catch (error) {
+      if (isReceiveAbort(args.signal, error)) {
+        logReceiveEnd(args.log, 499, { reason: "client-aborted" });
+        return;
+      }
+
+      args.log.error("receive:error", { error: String(error) });
+      const message = error instanceof ReceivePipelineHttpError ? error.message : String(error);
+      writer.finish(
+        capabilities.reportStatus
+          ? buildReceiveUnpackFailureReport(args.commands, message)
+          : undefined,
+        message
+      );
+      logReceiveEnd(args.log, 200, { reason: "sideband-unpack-error" });
+    } finally {
+      if (!disconnect.signal.aborted) controller.close();
+    }
+  }
+
+  let completion: Promise<void>;
+  const responseStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      completion = streamResult(controller);
+      return completion;
+    },
+    cancel() {
+      // Quiet clients may disconnect without ever receiving a progress packet.
+      // Let cancellation settle only after the pipeline releases its resources.
+      disconnect.abort();
+      return completion;
     },
   });
 
@@ -237,6 +156,7 @@ export async function handleStreamingReceivePackPOST(
   request: Request,
   ctx: ExecutionContext,
   options?: {
+    cacheCtx?: CacheContext;
     onRepoStateChanged?: RepoStateChangeHandler | undefined;
   }
 ): Promise<Response> {
@@ -256,10 +176,31 @@ export async function handleStreamingReceivePackPOST(
     return clientAbortedResponse();
   }
 
-  const { cacheCtx, limiter } = buildReceiveCacheContext(request, ctx, repoId);
+  // Git's HTTP transport probes authentication with a single flush packet
+  // before sending a large, chunked POST. The route has already authenticated
+  // the client. There is no ref transaction or receive lease for this probe.
+  if (request.headers.get("Content-Length") === String(FLUSH.length)) {
+    if (!bytesEqual(new Uint8Array(await request.arrayBuffer()), flushPkt())) {
+      logReceiveEnd(log, 400, { reason: "invalid-probe" });
+      return new Response("Malformed receive-pack probe\n", { status: 400 });
+    }
+    logReceiveEnd(log, 200, { reason: "auth-probe" });
+    return new Response(null, {
+      headers: {
+        "Content-Type": "application/x-git-receive-pack-result",
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+
+  const cacheCtx: CacheContext = options?.cacheCtx ?? { req: request, ctx };
+  ensureMemo(cacheCtx, repoId);
+  // Share the request's advisory budget. The cost of indexing varies with
+  // delta locality, so a fixture's operation count cannot gate publication.
+  const limiter = getLimiter(cacheCtx);
 
   countReceiveSubrequest(cacheCtx, log, "do:begin-receive");
-  const begin = await stub.beginReceive();
+  const begin = await limiter.run("do:begin-receive", async () => await stub.beginReceive());
   if (!begin.ok) {
     log.warn("receive:block-busy", { retryAfter: begin.retryAfter, mode: "streaming" });
     logReceiveEnd(log, 503, { reason: "receive-lease-active" });
@@ -272,90 +213,101 @@ export async function handleStreamingReceivePackPOST(
     });
   }
 
+  const lease = {
+    env,
+    repoId,
+    ctx,
+    stub,
+    log,
+    leaseToken: begin.lease.token,
+    limiter,
+    countSubrequest: (op: string, n = 1) => countReceiveSubrequest(cacheCtx, log, op, n),
+  };
   let pipelineStarted = false;
+  let packStream: ReadableStream<Uint8Array> | undefined;
+  const disconnect = new AbortController();
+  const signal = AbortSignal.any([request.signal, disconnect.signal]);
   try {
-    const { lines, bytesConsumed, packStream } = await readPktSectionStream(request.body);
-    throwIfReceiveAborted(request, log, "read-command-section");
+    const section = await readPktSectionStream(request.body, signal);
+    packStream = section.packStream;
+    throwIfReceiveAborted(signal, log, "read-command-section");
 
-    const parsedRequest = parseReceiveRequest(lines);
-    const responseMode = selectReceiveResponseMode(parsedRequest.capabilities);
+    const parsed = parseReceiveRequest(section.lines);
+    if (!parsed) {
+      log.warn("receive:malformed-commands", { count: section.lines.length });
+      logReceiveEnd(log, 400, { reason: "malformed-commands" });
+      return new Response("Malformed receive-pack commands\n", { status: 400 });
+    }
+    const { commands, capabilities } = parsed;
+    const mode = capabilities.sideBand64k ? "side-band-64k" : "plain";
 
-    const invalidCommand = parsedRequest.commands.find((command) => !isValidRefName(command.ref));
+    const invalidCommand = commands.find((command) => !isValidRefName(command.ref));
     if (invalidCommand) {
-      countReceiveSubrequest(cacheCtx, log, "do:abort-receive");
-      await stub.abortReceive(begin.lease.token).catch(() => {});
       log.warn("receive:invalid-ref", { ref: invalidCommand.ref });
-      const response = buildInvalidRefResponse({
-        mode: responseMode,
-        commands: parsedRequest.commands,
+      const response = buildReceiveResultResponse({
+        mode,
+        rejection: "invalid-ref",
+        reportStatusBody: capabilities.reportStatus
+          ? buildReceiveUnpackFailureReport(commands, "invalid-ref", "invalid")
+          : undefined,
+        changed: false,
+        empty: false,
       });
       logReceiveEnd(log, response.status, { reason: "invalid-ref", changed: false, empty: false });
       return response;
     }
 
-    const preflightStatuses = validateReceiveCommands(begin.refs, parsedRequest.commands);
-    if (!preflightStatuses.every((status) => status.ok)) {
-      countReceiveSubrequest(cacheCtx, log, "do:abort-receive");
-      await stub.abortReceive(begin.lease.token).catch(() => {});
+    const statuses = validateReceiveCommands(begin.refs, commands);
+    const rejected = statuses.find((status) => !status.ok);
+    if (rejected) {
       log.warn("receive:ref-conflict", {
-        conflictCount: preflightStatuses.filter((status) => !status.ok).length,
+        conflictCount: statuses.filter((status) => !status.ok).length,
         stage: "preflight",
       });
-      const response = buildPreflightConflictResponse({
-        mode: responseMode,
-        commands: parsedRequest.commands,
-        statuses: preflightStatuses,
+      const response = buildReceiveResultResponse({
+        mode,
+        rejection: rejected.msg || "rejected",
+        reportStatusBody: capabilities.reportStatus
+          ? buildReceiveReportStatus({ unpackOk: true, commands, statuses })
+          : undefined,
+        changed: false,
+        empty: false,
       });
       logReceiveEnd(log, response.status, { reason: "preflight-ref-conflict", changed: false });
       return response;
     }
 
-    if (responseMode === "side-band-64k") {
-      return createSidebandReceiveResponse({
-        env,
-        repoId,
-        request,
-        ctx,
-        stub,
-        log,
-        cacheCtx,
-        limiter,
-        leaseToken: begin.lease.token,
-        activeCatalog: begin.activeCatalog,
-        commands: parsedRequest.commands,
-        capabilities: parsedRequest.capabilities,
-        packStream,
-        bytesConsumed,
-        onRepoStateChanged: options?.onRepoStateChanged,
-      });
+    const pipeline = {
+      ...lease,
+      signal,
+      cacheCtx,
+      activeCatalog: begin.activeCatalog,
+      commands,
+      packStream,
+      expectedLength: getRemainingBodyLength(request, section.bytesConsumed),
+    };
+    // The pipeline owns the lease for both response modes from this point,
+    // including when the sideband response is still being streamed.
+    pipelineStarted = true;
+    if (mode === "side-band-64k") {
+      return createSidebandReceiveResponse(
+        pipeline,
+        capabilities,
+        disconnect,
+        options?.onRepoStateChanged
+      );
     }
 
-    pipelineStarted = true;
-    const result = await executeReceivePipeline({
-      env,
-      repoId,
-      request,
-      ctx,
-      packStream,
-      bytesConsumed,
-      stub,
-      leaseToken: begin.lease.token,
-      activeCatalog: begin.activeCatalog,
-      commands: parsedRequest.commands,
-      log,
-      cacheCtx,
-      limiter,
-      countSubrequest: (op, n = 1) => countReceiveSubrequest(cacheCtx, log, op, n),
-    });
-
+    const result = await executeReceivePipeline(pipeline);
     scheduleRepoStateChange(ctx, options?.onRepoStateChanged, {
       changed: result.changed,
       empty: result.empty,
     });
 
     const response = buildReceiveResultResponse({
-      mode: "plain",
-      reportStatusBody: result.reportStatusBody,
+      mode,
+      rejection: result.rejection,
+      reportStatusBody: capabilities.reportStatus ? result.reportStatusBody : undefined,
       changed: result.changed,
       empty: result.empty,
     });
@@ -367,12 +319,7 @@ export async function handleStreamingReceivePackPOST(
     });
     return response;
   } catch (error) {
-    if (!pipelineStarted) {
-      countReceiveSubrequest(cacheCtx, log, "do:abort-receive");
-      await stub.abortReceive(begin.lease.token).catch(() => {});
-    }
-
-    if (isReceiveAbort(request, error)) {
+    if (isReceiveAbort(signal, error)) {
       log.info("receive:aborted", { error: String(error) });
       logReceiveEnd(log, 499, { reason: "client-aborted" });
       return clientAbortedResponse();
@@ -395,5 +342,12 @@ export async function handleStreamingReceivePackPOST(
     });
     logReceiveEnd(log, response.status, { reason: "error" });
     return response;
+  } finally {
+    if (!pipelineStarted) {
+      await cleanupFailedReceive(lease, { reason: "preflight-rejected" });
+      await packStream?.cancel().catch((error) => {
+        log.warn("receive:cancel-pack-failed", { error: String(error) });
+      });
+    }
   }
 }

@@ -262,10 +262,9 @@ export async function handleCompactionMessage(
     const packKey = r2PackKey(doPrefix(body.doId), `pack-cmp-${begin.lease.token}.pack`);
     stagedUpload = await stagePackToR2({
       env,
-      request: new Request(`https://queue.internal/${encodeURIComponent(repoLabel)}/compact-pack`),
+      log,
       packStream: rewriteResult.stream,
       packKey,
-      bytesConsumed: 0,
       limiter,
       countSubrequest: (op, n = 1) => countCompactionSubrequest(cacheCtx, log, op, n),
     });

@@ -1,4 +1,5 @@
 import type { ReceiveCommand } from "@/worker/git/operations/validation";
+import { isValidOid } from "@/worker/common/hex";
 
 export type ReceiveNegotiatedCapabilities = {
   reportStatus: boolean;
@@ -13,8 +14,6 @@ export type ParsedReceiveRequest = {
   commands: ReceiveCommand[];
   capabilities: ReceiveNegotiatedCapabilities;
 };
-
-export type ReceiveCommandList = ReceiveCommand[];
 
 function parseCapabilities(firstLine: string): ReceiveNegotiatedCapabilities {
   const nulIndex = firstLine.indexOf("\0");
@@ -39,7 +38,8 @@ function parseCapabilities(firstLine: string): ReceiveNegotiatedCapabilities {
   };
 }
 
-export function parseReceiveRequest(lines: string[]): ParsedReceiveRequest {
+export function parseReceiveRequest(lines: string[]): ParsedReceiveRequest | undefined {
+  if (lines.length === 0) return undefined;
   const commands: ReceiveCommand[] = [];
   const capabilities = parseCapabilities(lines[0] || "");
 
@@ -52,12 +52,17 @@ export function parseReceiveRequest(lines: string[]): ParsedReceiveRequest {
       }
     }
 
-    const parts = line.trim().split(/\s+/);
-    if (parts.length < 3) continue;
+    // Skipping a malformed command would apply only part of an atomic push.
+    // Leave the full ref untouched for the ref-name validator.
+    const oldOid = line.slice(0, 40);
+    const newOid = line.slice(41, 81);
+    if (line[40] !== " " || line[81] !== " " || !isValidOid(oldOid) || !isValidOid(newOid)) {
+      return undefined;
+    }
     commands.push({
-      oldOid: parts[0] || "",
-      newOid: parts[1] || "",
-      ref: parts.slice(2).join(" "),
+      oldOid: oldOid.toLowerCase(),
+      newOid: newOid.toLowerCase(),
+      ref: line.slice(82),
     });
   }
 
