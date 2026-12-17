@@ -1,17 +1,11 @@
+import type { CommitView } from "@/client/components/CommitRow";
 import { Pager } from "@/client/components/Pager";
 import { type Progress, ProgressBanner } from "@/client/components/ProgressBanner";
 import { RepoNav } from "@/client/components/RepoNav";
 import { MergeExpanderIsland } from "@/client/islands/merge-expander";
 import { IslandHost } from "@/client/server/IslandHost";
-
-type CommitView = {
-  oid: string;
-  shortOid: string;
-  firstLine: string;
-  authorName: string;
-  when: string;
-  isMerge?: boolean;
-};
+import { shortRefName } from "@/shared/git/ref-display";
+import { OID_RE } from "@/shared/web/validation";
 
 type PagerModel = {
   perPageLinks: Array<{ text: string; href: string }>;
@@ -38,15 +32,16 @@ export function CommitsPage({
   pager,
   progress,
 }: CommitsPageProps) {
-  const refLabel =
-    ref.length === 40 ? (
-      <>
-        <span className="font-mono sm:hidden">{ref.slice(0, 12)}…</span>
-        <span className="hidden font-mono sm:inline">{ref}</span>
-      </>
-    ) : (
-      <span className="font-mono">{ref}</span>
-    );
+  const refLabel = OID_RE.test(ref) ? (
+    <>
+      <span className="font-mono sm:hidden">{ref.slice(0, 12)}…</span>
+      <span className="hidden font-mono sm:inline">{ref}</span>
+    </>
+  ) : (
+    <span className="font-mono wrap-anywhere" title={ref}>
+      {shortRefName(ref)}
+    </span>
+  );
 
   return (
     <div>

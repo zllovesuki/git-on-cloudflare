@@ -5,15 +5,12 @@ import { Check, GitBranch, Tag } from "lucide-react";
 
 import { hydrateIsland } from "@/client/hydrate";
 import { buttonClasses } from "@/client/components/ui/button";
-
-type RefItem = {
-  name: string;
-  displayName: string;
-};
+import { shortRefName, type RefOption } from "@/shared/git/ref-display";
+import { OID_RE } from "@/shared/web/validation";
 
 type RefApiResponse = {
-  branches?: RefItem[];
-  tags?: RefItem[];
+  branches: RefOption[];
+  tags: RefOption[];
 };
 
 export type RefPickerProps = {
@@ -22,41 +19,41 @@ export type RefPickerProps = {
   currentRef: string;
 };
 
-function decodeSafe(value: string): string {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return value;
-  }
-}
-
 function formatRefLabel(ref: string): string {
-  return /^[0-9a-f]{40}$/i.test(ref) ? `${ref.slice(0, 7)}...` : ref || "...";
+  return OID_RE.test(ref) ? `${ref.slice(0, 7)}...` : shortRefName(ref) || "...";
 }
 
-function buildRefHref(currentUrl: string, nextRef: string): string {
+// A commit detail is pinned to its path OID. Switching refs there opens
+// history. Keep the browsing path or page size, but drop the old revision's
+// cursor, page number and line anchor. Each option already has an encoded ref.
+export function buildRefLinkBase(currentUrl: string): string {
   const url = new URL(currentUrl);
-  url.searchParams.set("ref", nextRef);
+  const [, owner, repo, view] = url.pathname.split("/");
+  const history = view === "commit" || view === "commits";
+  const key = history ? "per_page" : "path";
+  const value = url.searchParams.get(key);
+  if (history) url.pathname = `/${owner}/${repo}/commits`;
+  url.hash = "";
+  url.search = "";
+  if (value) url.searchParams.set(key, value);
+  url.searchParams.set("ref", "");
   return url.toString();
 }
 
 function RefPickerSection({
   title,
   kind,
-  currentRef,
-  currentUrl,
+  currentItem,
+  baseHref,
   items,
-  query,
 }: {
   title: string;
   kind: "branch" | "tag";
-  currentRef: string;
-  currentUrl: string | null;
-  items: RefItem[];
-  query: string;
+  currentItem?: RefOption;
+  baseHref: string;
+  items: RefOption[];
 }) {
-  const filtered = items.filter((item) => item.displayName.toLowerCase().includes(query));
-  if (!filtered.length) {
+  if (!items.length) {
     return null;
   }
 
@@ -67,13 +64,11 @@ function RefPickerSection({
       <div className="mt-1 px-2 py-1 text-xs font-semibold uppercase text-zinc-500 dark:text-zinc-400">
         {title}
       </div>
-      {filtered.map((item) => {
-        const raw = decodeSafe(item.name);
-        const isCurrent = raw === currentRef;
-        const href = currentUrl ? buildRefHref(currentUrl, raw) : null;
-        return isCurrent ? (
+      {items.map((item) => {
+        return item.name === currentItem?.name ? (
           <span
             key={`${title}-${item.name}`}
+            aria-current="true"
             className="flex items-center gap-2 rounded border border-accent-200 bg-accent-50 px-2 py-1.5 text-accent-700 dark:border-accent-800 dark:bg-accent-900/20 dark:text-accent-300"
           >
             <Check className="h-4 w-4 flex-shrink-0" aria-hidden="true" />
@@ -81,12 +76,12 @@ function RefPickerSection({
               className="h-4 w-4 flex-shrink-0 text-zinc-400 dark:text-zinc-500"
               aria-hidden="true"
             />
-            <span className="font-medium">{item.displayName}</span>
+            <span className="font-medium wrap-anywhere">{item.displayName}</span>
           </span>
-        ) : href ? (
+        ) : (
           <a
             key={`${title}-${item.name}`}
-            href={href}
+            href={baseHref + item.name}
             className="flex items-center gap-2 rounded px-2 py-1.5 text-zinc-700 transition-colors hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-700"
           >
             <span className="h-4 w-4 flex-shrink-0"></span>
@@ -94,20 +89,8 @@ function RefPickerSection({
               className="h-4 w-4 flex-shrink-0 text-zinc-400 dark:text-zinc-500"
               aria-hidden="true"
             />
-            <span>{item.displayName}</span>
+            <span className="wrap-anywhere">{item.displayName}</span>
           </a>
-        ) : (
-          <span
-            key={`${title}-${item.name}`}
-            className="flex items-center gap-2 rounded px-2 py-1.5 text-zinc-700 dark:text-zinc-300"
-          >
-            <span className="h-4 w-4 flex-shrink-0"></span>
-            <Icon
-              className="h-4 w-4 flex-shrink-0 text-zinc-400 dark:text-zinc-500"
-              aria-hidden="true"
-            />
-            <span>{item.displayName}</span>
-          </span>
         );
       })}
     </>
@@ -117,53 +100,39 @@ function RefPickerSection({
 export function RefPickerIsland({ owner, repo, currentRef }: RefPickerProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const filterRef = useRef<HTMLInputElement | null>(null);
-  const [currentUrl, setCurrentUrl] = useState<string | null>(null);
-  const [open, setOpen] = useState(false);
+  const [baseHref, setBaseHref] = useState("");
+  const open = Boolean(baseHref);
   const [query, setQuery] = useState("");
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [data, setData] = useState<RefApiResponse>({ branches: [], tags: [] });
+  const [data, setData] = useState<RefApiResponse | null>(null);
 
   useEffect(() => {
-    setCurrentUrl(window.location.href);
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
+    // Keep the first successful result for this page. Closing during a
+    // request cancels it, and reopening after a failure retries.
+    if (!open || data) return;
+    const controller = new AbortController();
 
     async function loadRefs() {
-      setLoading(true);
       setError(null);
 
       try {
-        const response = await fetch(`/${owner}/${repo}/api/refs`);
+        const response = await fetch(`/${owner}/${repo}/api/refs`, { signal: controller.signal });
         if (!response.ok) {
           throw new Error(`HTTP ${response.status}`);
         }
 
-        const nextData = (await response.json()) as RefApiResponse;
-        if (!cancelled) {
-          setData({
-            branches: nextData.branches || [],
-            tags: nextData.tags || [],
-          });
-        }
+        const nextData: RefApiResponse = await response.json();
+        if (!controller.signal.aborted) setData(nextData);
       } catch (err) {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setError(err instanceof Error ? err.message : "Failed to load refs");
-        }
-      } finally {
-        if (!cancelled) {
-          setLoading(false);
         }
       }
     }
 
     void loadRefs();
-    return () => {
-      cancelled = true;
-    };
-  }, [owner, repo]);
+    return () => controller.abort();
+  }, [open, data, owner, repo]);
 
   useEffect(() => {
     if (!open) {
@@ -176,14 +145,15 @@ export function RefPickerIsland({ owner, repo, currentRef }: RefPickerProps) {
     }, 0);
 
     function onPointerDown(event: MouseEvent) {
-      if (!rootRef.current?.contains(event.target as Node)) {
-        setOpen(false);
+      if (event.target instanceof Node && !rootRef.current?.contains(event.target)) {
+        setBaseHref("");
       }
     }
 
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === "Escape") {
-        setOpen(false);
+        setBaseHref("");
+        rootRef.current?.querySelector("summary")?.focus();
       }
     }
 
@@ -197,15 +167,20 @@ export function RefPickerIsland({ owner, repo, currentRef }: RefPickerProps) {
     };
   }, [open]);
 
-  const branches = data.branches || [];
-  const tags = data.tags || [];
+  const currentItem = useMemo(() => {
+    if (!data || currentRef === "HEAD" || OID_RE.test(currentRef)) return;
+    // Existing short URLs resolve branches before tags, like resolveRef.
+    const encoded = encodeURIComponent(currentRef);
+    const matches = (item: RefOption) =>
+      currentRef.startsWith("refs/") ? item.name === encoded : item.displayName === currentRef;
+    return data.branches.find(matches) ?? data.tags.find(matches);
+  }, [data, currentRef]);
   const queryLower = query.trim().toLowerCase();
-  const hasCurrentRef = useMemo(
-    () => [...branches, ...tags].some((item) => decodeSafe(item.name) === currentRef),
-    [branches, currentRef, tags]
-  );
+  const matchesQuery = (item: RefOption) => item.displayName.toLowerCase().includes(queryLower);
+  const branches = open && data ? data.branches.filter(matchesQuery) : [];
+  const tags = open && data ? data.tags.filter(matchesQuery) : [];
   const showCurrentChip =
-    !hasCurrentRef && currentRef && formatRefLabel(currentRef).includes(queryLower);
+    !currentItem && currentRef && currentRef.toLowerCase().includes(queryLower);
 
   return (
     <div ref={rootRef} className="relative">
@@ -214,15 +189,18 @@ export function RefPickerIsland({ owner, repo, currentRef }: RefPickerProps) {
           className={buttonClasses("secondary", "sm")}
           onClick={(event) => {
             event.preventDefault();
-            setOpen((value) => !value);
+            setBaseHref(open ? "" : buildRefLinkBase(window.location.href));
           }}
         >
-          <span>{formatRefLabel(currentRef)}</span>
+          <span title={currentRef} className="max-w-32 truncate">
+            {formatRefLabel(currentRef)}
+          </span>
         </summary>
         <div className="fixed inset-x-0 z-20 mx-3 mt-2 rounded-xl border border-zinc-200 bg-white p-3 shadow-xl dark:border-zinc-800/60 dark:bg-zinc-900 sm:absolute sm:right-0 sm:left-auto sm:mx-0 sm:w-72 sm:p-2 sm:shadow-md">
           <input
             ref={filterRef}
             type="text"
+            aria-label="Filter branches and tags"
             placeholder="Filter branches/tags"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
@@ -230,13 +208,14 @@ export function RefPickerIsland({ owner, repo, currentRef }: RefPickerProps) {
             autoComplete="off"
           />
           <div className="mt-2 max-h-48 overflow-y-auto text-sm sm:max-h-64 [&::-webkit-scrollbar]:hidden [-ms-overflow-style:none] [scrollbar-width:none]">
-            {loading ? (
+            {!open ? <a href={`/${owner}/${repo}`}>Browse branches and tags</a> : null}
+            {open && !data && !error ? (
               <div className="text-zinc-500 dark:text-zinc-400 px-2 py-2">Loading...</div>
             ) : null}
-            {!loading && error ? (
+            {open && error ? (
               <div className="text-zinc-500 dark:text-zinc-400 px-2 py-2">{error}</div>
             ) : null}
-            {!loading && !error ? (
+            {open && data ? (
               <>
                 {showCurrentChip ? (
                   <>
@@ -246,7 +225,7 @@ export function RefPickerIsland({ owner, repo, currentRef }: RefPickerProps) {
                     <span className="flex items-center gap-2 rounded border border-accent-200 bg-accent-50 px-2 py-1.5 text-accent-700 dark:border-accent-800 dark:bg-accent-900/20 dark:text-accent-300">
                       <Check className="h-4 w-4 flex-shrink-0" aria-hidden="true" />
                       <span className="font-medium">
-                        {/^[0-9a-f]{40}$/i.test(currentRef)
+                        {OID_RE.test(currentRef)
                           ? `Commit: ${formatRefLabel(currentRef)}`
                           : currentRef}
                       </span>
@@ -257,22 +236,18 @@ export function RefPickerIsland({ owner, repo, currentRef }: RefPickerProps) {
                 <RefPickerSection
                   title="Branches"
                   kind="branch"
-                  currentRef={currentRef}
-                  currentUrl={currentUrl}
+                  currentItem={currentItem}
+                  baseHref={baseHref}
                   items={branches}
-                  query={queryLower}
                 />
                 <RefPickerSection
                   title="Tags"
                   kind="tag"
-                  currentRef={currentRef}
-                  currentUrl={currentUrl}
+                  currentItem={currentItem}
+                  baseHref={baseHref}
                   items={tags}
-                  query={queryLower}
                 />
-                {!showCurrentChip &&
-                !branches.some((item) => item.displayName.toLowerCase().includes(queryLower)) &&
-                !tags.some((item) => item.displayName.toLowerCase().includes(queryLower)) ? (
+                {!showCurrentChip && !branches.length && !tags.length ? (
                   <div className="text-zinc-500 dark:text-zinc-400 px-2 py-2">No refs</div>
                 ) : null}
               </>

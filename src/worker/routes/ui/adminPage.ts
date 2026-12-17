@@ -43,7 +43,7 @@ export async function handleAdminPage(c: AppContext<"/:owner/:repo/admin">) {
   const { compactionStatus, compactionStartedAt } = computeCompactionStatus(state.compaction);
 
   const defaultBranch = getDefaultBranchFromHead(head);
-  const refEnc = encodeURIComponent(defaultBranch);
+  const refEnc = encodeURIComponent(head?.target || "refs/heads/main");
 
   return renderUiDocumentResponse(
     env,

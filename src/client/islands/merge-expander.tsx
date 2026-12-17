@@ -1,19 +1,9 @@
 /// <reference lib="dom" />
 
-import type { MouseEvent } from "react";
 import { Fragment, useState } from "react";
 
 import { hydrateIsland } from "@/client/hydrate";
-import { CommitRow } from "@/client/components/CommitRow";
-
-type CommitView = {
-  oid: string;
-  shortOid: string;
-  firstLine: string;
-  authorName: string;
-  when: string;
-  isMerge?: boolean;
-};
+import { CommitRow, type CommitView } from "@/client/components/CommitRow";
 
 export type MergeExpanderProps = {
   owner: string;
@@ -77,17 +67,6 @@ export function MergeExpanderIsland({ owner, repo, commits }: MergeExpanderProps
     }
   }
 
-  function onMergeRowClick(oid: string) {
-    return (event: MouseEvent<HTMLTableRowElement>) => {
-      const target = event.target as HTMLElement;
-      if (target.closest("a, button")) {
-        return;
-      }
-
-      void toggleMerge(oid);
-    };
-  }
-
   return (
     <table
       id="commits-table"
@@ -122,11 +101,9 @@ export function MergeExpanderIsland({ owner, repo, commits }: MergeExpanderProps
                   owner={owner}
                   repo={repo}
                   commit={commit}
-                  isMerge={isMerge}
                   rowClass={mergeRowClass}
-                  toggleOid={isMerge ? mergeOid : undefined}
                   mergeExpanded={isExpanded}
-                  onToggle={isMerge ? onMergeRowClick(mergeOid) : undefined}
+                  onToggle={isMerge ? () => void toggleMerge(mergeOid) : undefined}
                 />
                 {isMerge && isExpanded && isLoading ? (
                   <MergeStatusRow message="Loading..." />

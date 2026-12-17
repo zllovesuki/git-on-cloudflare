@@ -1,5 +1,5 @@
 import type { HeadInfo, Ref } from "@/worker/git";
-import { readPath } from "@/worker/git";
+import { isTreeMode, readBlob, readPath } from "@/worker/git";
 import { classifyRef, formatRefOption, shortRefName } from "@/shared/git/ref-display";
 import { isValidOwnerRepo, bytesToText } from "@/shared/web";
 import { buildCacheKeyFrom, cacheOrLoadJSONForRequest } from "@/worker/cache";
@@ -67,41 +67,39 @@ export async function handleRepoOverview(c: AppContext<"/:owner/:repo">) {
 
   const defaultRef = head?.target || (refs[0]?.name ?? "refs/heads/main");
   const refShort = shortRefName(defaultRef);
-  const refEnc = encodeURIComponent(refShort);
+  const refEnc = encodeURIComponent(defaultRef);
+  const tip = refs.find((ref) => ref.name === defaultRef)?.oid;
   const branchesData = refs
     .filter((ref) => classifyRef(ref.name) === "branch")
     .map(formatRefOption);
   const tagsData = refs.filter((ref) => classifyRef(ref.name) === "tag").map(formatRefOption);
 
+  // Use the same refs snapshot as the branch list. A branch may move while
+  // the page is rendering, and an unborn HEAD has no tree to inspect.
   const readReadme = async (): Promise<{ md: string } | null> => {
+    if (!tip) return null;
     try {
+      const root = await readPath(env, repoId, tip, "", cacheCtx);
+      if (root.type !== "tree") return null;
       const candidates = ["README.md", "README.MD", "Readme.md", "README", "readme.md"];
-      const results = await Promise.all(
-        candidates.map(async (name) => {
-          try {
-            const res = await readPath(env, repoId, refShort, name, cacheCtx);
-            if (res.type === "blob") {
-              return { name, content: res.content };
-            }
-          } catch {}
-          return null;
-        })
-      );
-      const found = results.find((r) => r !== null) as {
-        name: string;
-        content: Uint8Array;
-      } | null;
-      if (!found) return null;
-      const text = bytesToText(found.content);
-      return { md: text };
-    } catch {
+      for (const name of candidates) {
+        const entry = root.entries.find((item) => item.name === name);
+        if (!entry || isTreeMode(entry.mode) || entry.mode === "160000") continue;
+        const blob = await readBlob(env, repoId, entry.oid, cacheCtx);
+        if (blob.type === "blob" && blob.content) return { md: bytesToText(blob.content) };
+      }
+      return null;
+    } catch (error) {
+      c.var
+        .logFor({ service: "RepoOverview", repoId })
+        .warn("overview:readme-unavailable", { tip, error: String(error) });
       return null;
     }
   };
 
   const cacheKeyReadme = buildCacheKeyFrom(c.req.raw, "/_cache/readme", {
     repo: repoId,
-    ref: refShort,
+    oid: tip,
   });
   const readmeData = await cacheOrLoadJSONForRequest<{ md: string }>(
     cacheCtx,
@@ -119,6 +117,7 @@ export async function handleRepoOverview(c: AppContext<"/:owner/:repo">) {
       title: `${owner}/${repo}`,
       owner,
       repo,
+      cloneUrl: new URL(`/${owner}/${repo}`, c.req.url).href,
       refShort,
       refEnc,
       branches: branchesData,

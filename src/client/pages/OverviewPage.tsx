@@ -4,19 +4,16 @@ import { type Progress, ProgressBanner } from "@/client/components/ProgressBanne
 import { RepoNav } from "@/client/components/RepoNav";
 import { Card } from "@/client/components/ui/card";
 import { EmptyState } from "@/client/components/EmptyState";
-
-type RefLink = {
-  name: string;
-  displayName: string;
-};
+import type { RefOption } from "@/shared/git/ref-display";
 
 export type OverviewPageProps = {
   owner: string;
   repo: string;
+  cloneUrl: string;
   refShort: string;
   refEnc: string;
-  branches: RefLink[];
-  tags: RefLink[];
+  branches: RefOption[];
+  tags: RefOption[];
   readmeMd?: string;
   progress?: Progress;
 };
@@ -24,6 +21,7 @@ export type OverviewPageProps = {
 export function OverviewPage({
   owner,
   repo,
+  cloneUrl,
   refShort,
   refEnc,
   branches,
@@ -35,6 +33,9 @@ export function OverviewPage({
     <>
       <RepoNav owner={owner} repo={repo} refEnc={refEnc} showRefDropdown={false} />
       <ProgressBanner progress={progress} />
+      <code className="select-all wrap-anywhere" data-clone-path={`/${owner}/${repo}`}>
+        {`git clone ${cloneUrl}`}
+      </code>
       <div className="mt-6 grid gap-6 md:grid-cols-[1fr_2fr] [&>*]:min-w-0">
         {/* Left column: Refs */}
         <div className="space-y-6">
@@ -43,13 +44,13 @@ export function OverviewPage({
               <GitBranch className="inline h-4 w-4 text-accent-500" aria-hidden="true" />
               Branches
             </h3>
-            <p className="mb-2 text-sm text-zinc-500 dark:text-zinc-400">
+            <p className="mb-2 wrap-anywhere text-sm text-zinc-500 dark:text-zinc-400">
               Default: <code>{refShort}</code>
             </p>
             <div className="[&>div]:border-b [&>div]:border-zinc-200 dark:[&>div]:border-zinc-800 [&>div]:py-2 [&>div:last-child]:border-b-0">
               {branches.length ? (
                 branches.map((branch) => (
-                  <div key={branch.name}>
+                  <div key={branch.name} className="wrap-anywhere">
                     <a href={`/${owner}/${repo}/tree?ref=${branch.name}`}>{branch.displayName}</a>
                   </div>
                 ))
@@ -74,7 +75,7 @@ export function OverviewPage({
             <div className="[&>div]:border-b [&>div]:border-zinc-200 dark:[&>div]:border-zinc-800 [&>div]:py-2 [&>div:last-child]:border-b-0">
               {tags.length ? (
                 tags.map((tag) => (
-                  <div key={tag.name}>
+                  <div key={tag.name} className="wrap-anywhere">
                     <a href={`/${owner}/${repo}/tree?ref=${tag.name}`}>{tag.displayName}</a>
                   </div>
                 ))
@@ -95,7 +96,7 @@ export function OverviewPage({
             <Card>
               <MarkdownContent
                 markdown={readmeMd}
-                context={{ owner, repo, ref: refShort, baseDir: "" }}
+                context={{ owner, repo, ref: decodeURIComponent(refEnc), baseDir: "" }}
               />
             </Card>
           ) : (

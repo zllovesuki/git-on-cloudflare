@@ -1,5 +1,7 @@
 import { ArrowRight } from "lucide-react";
 
+const sourceUrl = "https://git.limic.dev/rachel/git-on-cloudflare";
+
 export function HomePage() {
   return (
     <div className="space-y-12 pt-8 sm:pt-12">
@@ -22,11 +24,14 @@ export function HomePage() {
             <span className="h-3 w-3 rounded-full bg-red-500/60" />
             <span className="h-3 w-3 rounded-full bg-amber-500/60" />
             <span className="h-3 w-3 rounded-full bg-green-500/60" />
+            <span className="ml-1 text-xs text-zinc-600 dark:text-zinc-400">
+              Clone the git-on-cloudflare source
+            </span>
           </div>
           <div>
             <span className="select-none text-zinc-500">$ </span>
-            <span className="text-zinc-800 dark:text-zinc-100">
-              git clone https://git.limic.dev/rachel/git-on-cloudflare
+            <span className="select-all wrap-anywhere text-zinc-800 dark:text-zinc-100">
+              {`git clone ${sourceUrl}`}
             </span>
           </div>
         </div>
@@ -35,7 +40,7 @@ export function HomePage() {
       <section className="animate-slide-up opacity-0" style={{ animationDelay: "120ms" }}>
         <dl className="grid gap-x-12 gap-y-6 sm:grid-cols-2">
           <a
-            href="https://git.limic.dev/rachel/git-on-cloudflare"
+            href={sourceUrl}
             target="_blank"
             rel="noreferrer"
             className="group block rounded-xl border border-zinc-200 dark:border-zinc-800/60 bg-white dark:bg-zinc-900/50 p-4 no-underline transition-colors hover:border-zinc-300 dark:hover:border-zinc-700 hover:shadow-sm"

@@ -1,11 +1,12 @@
-import type { KeyboardEventHandler, MouseEventHandler } from "react";
+import type { MouseEvent } from "react";
 
-type CommitView = {
+export type CommitView = {
   oid: string;
   shortOid: string;
   firstLine: string;
   authorName: string;
   when: string;
+  isMerge?: boolean;
 };
 
 type CommitRowProps = {
@@ -13,12 +14,10 @@ type CommitRowProps = {
   repo: string;
   commit: CommitView;
   compact?: boolean;
-  isMerge?: boolean;
   rowClass?: string;
   mergeOf?: string;
-  toggleOid?: string;
   mergeExpanded?: boolean;
-  onToggle?: MouseEventHandler<HTMLTableRowElement>;
+  onToggle?: () => void;
 };
 
 export function CommitRow({
@@ -26,10 +25,8 @@ export function CommitRow({
   repo,
   commit,
   compact,
-  isMerge,
   rowClass,
   mergeOf,
-  toggleOid,
   mergeExpanded,
   onToggle,
 }: CommitRowProps) {
@@ -42,33 +39,30 @@ export function CommitRow({
     .filter(Boolean)
     .join(" ");
 
-  const onKeyDown: KeyboardEventHandler<HTMLTableRowElement> | undefined = onToggle
-    ? (event) => {
-        if (event.key !== "Enter" && event.key !== " ") {
-          return;
-        }
-        event.preventDefault();
-        onToggle(event as unknown as Parameters<NonNullable<typeof onToggle>>[0]);
-      }
-    : undefined;
+  function onRowClick(event: MouseEvent<HTMLTableRowElement>) {
+    // Keep the whole row clickable with a pointer. The link and disclosure
+    // button each handle their own clicks, including keyboard activation.
+    if (event.target instanceof Element && event.target.closest("a, button")) return;
+    onToggle?.();
+  }
 
   return (
     <tr
       className={classes || undefined}
       data-merge-of={mergeOf || undefined}
-      data-merge-oid={toggleOid || undefined}
-      onClick={onToggle}
-      onKeyDown={onKeyDown}
-      role={onToggle ? "button" : undefined}
-      tabIndex={onToggle ? 0 : undefined}
-      aria-expanded={onToggle ? mergeExpanded : undefined}
+      data-merge-oid={onToggle ? commit.oid : undefined}
+      onClick={onToggle ? onRowClick : undefined}
     >
       <td>
         <a href={`/${owner}/${repo}/commit/${commit.oid}`}>{commit.shortOid}</a>
       </td>
       <td className={compact ? "pl-6" : undefined}>
-        {isMerge ? (
-          <span
+        {onToggle ? (
+          <button
+            type="button"
+            onClick={onToggle}
+            aria-expanded={mergeExpanded}
+            aria-label={`Merge history for ${commit.shortOid}`}
             className={`merge-badge mr-2 inline-block rounded px-2 py-0.5 text-xs ${
               mergeExpanded
                 ? "bg-amber-200 text-amber-900 dark:border dark:border-amber-500/40 dark:bg-amber-900/40 dark:text-amber-200"
@@ -76,7 +70,7 @@ export function CommitRow({
             }`}
           >
             Merge
-          </span>
+          </button>
         ) : null}
         {commit.firstLine}
       </td>

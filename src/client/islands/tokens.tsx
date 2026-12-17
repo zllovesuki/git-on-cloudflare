@@ -103,21 +103,21 @@ export function TokensIsland({
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  // SSR-side `namespaceSlug` is already canonicalized lowercase; the
-  // namespace input is user-typed and can carry stray case/whitespace.
+  // The preview, repository options and submitted grant must all identify
+  // the same namespace, including when the user types uppercase letters.
+  const targetNamespace = namespaceSlug.trim().toLowerCase();
   const filteredRepos = useMemo(() => {
-    const target = namespaceSlug.trim().toLowerCase();
-    if (target.length === 0) return [];
-    return repositories.filter((repo) => repo.namespaceSlug === target);
-  }, [repositories, namespaceSlug]);
+    if (!targetNamespace) return [];
+    return repositories.filter((repo) => repo.namespaceSlug === targetNamespace);
+  }, [repositories, targetNamespace]);
 
   const canSubmit = useMemo(() => {
     if (submitting) return false;
     if (name.trim().length === 0) return false;
-    if (namespaceSlug.trim().length === 0) return false;
+    if (!targetNamespace) return false;
     if (scope === "repo" && !filteredRepos.some((repo) => repo.slug === repoSlug)) return false;
     return true;
-  }, [submitting, name, namespaceSlug, scope, repoSlug, filteredRepos]);
+  }, [submitting, name, targetNamespace, scope, repoSlug, filteredRepos]);
 
   useEffect(() => {
     if (!revealedToken) return;
@@ -232,13 +232,13 @@ export function TokensIsland({
                   ? {
                       scope: "namespace",
                       name: name.trim(),
-                      namespaceSlug: namespaceSlug.trim(),
+                      namespaceSlug: targetNamespace,
                       level,
                     }
                   : {
                       scope: "repo",
                       name: name.trim(),
-                      namespaceSlug: namespaceSlug.trim(),
+                      namespaceSlug: targetNamespace,
                       repoSlug: repoSlug.trim(),
                       level,
                     };
@@ -249,7 +249,12 @@ export function TokensIsland({
               Create token
             </h3>
 
-            <ScopeSegmented scope={scope} onChange={setScope} />
+            <ScopeSegmented
+              scope={scope}
+              namespaceSlug={targetNamespace}
+              repoSlug={repoSlug}
+              onChange={setScope}
+            />
 
             <Input
               label="Name"
@@ -261,11 +266,17 @@ export function TokensIsland({
               required
             />
             <Input
+              id="pat-namespace"
               label="Namespace"
               type="text"
               value={namespaceSlug}
-              onChange={(event) => setNamespaceSlug(event.target.value)}
-              placeholder={primaryNamespaceSlug ?? "rachel"}
+              onChange={(event) => {
+                const next = event.target.value;
+                // Another namespace may contain a repo with the same slug.
+                if (next.trim().toLowerCase() !== targetNamespace) setRepoSlug("");
+                setNamespaceSlug(next);
+              }}
+              placeholder={primaryNamespaceSlug ?? "your-namespace"}
               helperText="Defaults to your handle."
               required
             />
@@ -273,7 +284,11 @@ export function TokensIsland({
               filteredRepos.length === 0 ? (
                 <EmptyState
                   icon={<FolderGit2 className="h-5 w-5 text-zinc-400" aria-hidden="true" />}
-                  title={`No repositories under @${namespaceSlug.trim() || primaryNamespaceSlug || "namespace"}`}
+                  title={
+                    targetNamespace
+                      ? `No repositories under @${targetNamespace}`
+                      : "Enter a namespace"
+                  }
                   detail="Repo-scoped tokens become available once a repository exists under this namespace. Switch to namespace scope, or create a repo first."
                 />
               ) : (
@@ -354,10 +369,12 @@ function RevealPanel({ token, copied, onCopy, onDismiss }: RevealPanelProps) {
 
 type ScopeSegmentedProps = {
   scope: Scope;
+  namespaceSlug: string;
+  repoSlug: string;
   onChange: (next: Scope) => void;
 };
 
-function ScopeSegmented({ scope, onChange }: ScopeSegmentedProps) {
+function ScopeSegmented({ scope, namespaceSlug, repoSlug, onChange }: ScopeSegmentedProps) {
   const baseHalf =
     "flex flex-1 flex-col items-start gap-1 px-4 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40";
   const activeHalf = "bg-accent-500/10 text-accent-600 dark:text-accent-400";
@@ -379,7 +396,9 @@ function ScopeSegmented({ scope, onChange }: ScopeSegmentedProps) {
         <span className="font-mono text-[11px] font-semibold uppercase tracking-widest">
           Namespace
         </span>
-        <span className="font-mono text-[11px] text-zinc-500">@rachel</span>
+        <span className="font-mono text-[11px] wrap-anywhere text-zinc-600 dark:text-zinc-400">
+          {namespaceSlug ? `@${namespaceSlug}` : "Enter a namespace"}
+        </span>
       </button>
       <button
         type="button"
@@ -389,7 +408,9 @@ function ScopeSegmented({ scope, onChange }: ScopeSegmentedProps) {
         aria-checked={scope === "repo"}
       >
         <span className="font-mono text-[11px] font-semibold uppercase tracking-widest">Repo</span>
-        <span className="font-mono text-[11px] text-zinc-500">rachel/site</span>
+        <span className="font-mono text-[11px] wrap-anywhere text-zinc-600 dark:text-zinc-400">
+          {repoSlug ? `${namespaceSlug}/${repoSlug}` : "Select a repository"}
+        </span>
       </button>
     </div>
   );
