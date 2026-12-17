@@ -1,6 +1,6 @@
 import { applyD1Migrations } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createDb } from "@/worker/db/d1/client";
 import {
@@ -155,11 +155,32 @@ describe("resolveRepositoryRoute", () => {
     expect(route?.repositoryId).toBe(REPO_ID);
   });
 
-  it("returns null in cache-only mode when KV misses even if D1 has the row", async () => {
-    const route = await resolveRepositoryRoute(env, NAMESPACE_SLUG, REPO_SLUG, {
-      mode: "route-cache-only",
-    });
-    expect(route).toBeNull();
+  it("skips D1 on anonymous misses and checks a candidate in one request-session query", async () => {
+    const db = createDb(env.DB.withSession("first-unconstrained"));
+    const prepare = vi.spyOn(db.$client, "prepare");
+    try {
+      const missed = await resolveRepositoryRoute(env, NAMESPACE_SLUG, REPO_SLUG, {
+        mode: "route-cache-only",
+        db,
+      });
+      expect(missed).toBeNull();
+      expect(prepare).not.toHaveBeenCalled();
+
+      await putRouteCacheRecord(env, NAMESPACE_SLUG, REPO_SLUG, {
+        repositoryId: REPO_ID,
+        namespaceId: NAMESPACE_ID,
+        doName: DO_NAME,
+        updatedAt: Date.now(),
+      });
+      const hit = await resolveRepositoryRoute(env, NAMESPACE_SLUG, REPO_SLUG, {
+        mode: "route-cache-only",
+        db,
+      });
+      expect(hit?.source).toBe("kv");
+      expect(prepare).toHaveBeenCalledTimes(1);
+    } finally {
+      prepare.mockRestore();
+    }
   });
 
   it("returns null in cache-only mode when the cached record is stale", async () => {

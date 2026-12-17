@@ -1,6 +1,8 @@
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { env, exports as workerExports } from "cloudflare:workers";
 
+import worker from "@/worker/index";
 import { resolveRepositoryRoute } from "@/worker/repositories/route";
 
 import { ensureD1Migrations } from "./util/d1Setup";
@@ -64,11 +66,14 @@ async function postCreate(
     Origin: "https://example.com",
   };
   if (cookieHeader) headers.Cookie = cookieHeader;
-  const res = await workerExports.default.fetch("https://example.com/auth/api/repositories", {
+  const request = new Request("https://example.com/auth/api/repositories", {
     method: "POST",
     headers,
     body: JSON.stringify(body),
   });
+  const ctx = createExecutionContext();
+  const res = await worker.fetch(request, env, ctx);
+  await waitOnExecutionContext(ctx);
   return { status: res.status, payload: (await res.json()) as CreateOk | CreateFail };
 }
 
@@ -101,6 +106,29 @@ describe("POST /auth/api/repositories", () => {
     expect(route?.visibility).toBe("private");
     // doName for fresh repos uses the `repo:<id-suffix>` form.
     expect(route?.doName.startsWith("repo:")).toBe(true);
+  });
+
+  it("publishes a public route when the queue rejects the send", async () => {
+    const ns = uniqueNs("rc-repair");
+    const member = await createMember(ns);
+    const send = vi.spyOn(env.REPO_TASKS_QUEUE, "send").mockRejectedValueOnce(new Error("offline"));
+    try {
+      const { status } = await postCreate(member.cookieHeader, {
+        namespaceSlug: ns,
+        slug: "site",
+        visibility: "public",
+      });
+      expect(status).toBe(200);
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ kind: "route-cache-sync" }));
+      const route = await resolveRepositoryRoute(env, ns, "site", { mode: "route-cache-only" });
+      expect(route).toMatchObject({
+        source: "kv",
+        visibility: "public",
+        namespaceId: member.namespaceId,
+      });
+    } finally {
+      send.mockRestore();
+    }
   });
 
   it("rejects anonymous callers with 401", async () => {
@@ -187,6 +215,42 @@ describe("POST /auth/api/repositories", () => {
 });
 
 describe("PATCH /auth/api/repositories/:repositoryId", () => {
+  it("repairs a missing public candidate on a same-visibility retry", async () => {
+    const ns = `rcv-${Math.random().toString(36).slice(2, 8)}`;
+    const member = await createMember(ns);
+    const seed = await seedRepo(env, {
+      namespaceSlug: ns,
+      repoSlug: "site",
+      userId: member.userId,
+      visibility: "public",
+      skipRouteCache: true,
+    });
+    const send = vi.spyOn(env.REPO_TASKS_QUEUE, "send").mockRejectedValueOnce(new Error("offline"));
+    try {
+      const request = new Request(
+        `https://example.com/auth/api/repositories/${seed.repositoryId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "https://example.com",
+            Cookie: member.cookieHeader,
+          },
+          body: JSON.stringify({ visibility: "public" }),
+        }
+      );
+      const ctx = createExecutionContext();
+      const response = await worker.fetch(request, env, ctx);
+      await waitOnExecutionContext(ctx);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ previous: "public", visibility: "public" });
+      const route = await resolveRepositoryRoute(env, ns, "site", { mode: "route-cache-only" });
+      expect(route?.repositoryId).toBe(seed.repositoryId);
+    } finally {
+      send.mockRestore();
+    }
+  });
+
   it("public->private flip enqueues route-cache-sync that removes the route KV record", async () => {
     const ns = `rcv-${Math.random().toString(36).slice(2, 8)}`;
     const member = await createMember(ns);

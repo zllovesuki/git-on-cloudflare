@@ -58,6 +58,28 @@ export type RepositoryListing = {
   namespace: { id: string; slug: string };
 };
 
+type RepositoryLookup = { id: string } | { namespaceSlug: string; repoSlug: string };
+
+// A route belongs to the repository currently at those slugs. Queue messages
+// also carry the original repository ID, which may now point to a new path.
+// Resolve either identity and its namespace in one indexed D1 statement.
+export async function findRepositoryListing(
+  db: Db,
+  lookup: RepositoryLookup
+): Promise<RepositoryListing | undefined> {
+  const condition =
+    "id" in lookup
+      ? eq(repositories.id, lookup.id)
+      : and(eq(namespaces.slug, lookup.namespaceSlug), eq(repositories.slug, lookup.repoSlug));
+  const rows = await db
+    .select({ repository: repositories, namespace: { id: namespaces.id, slug: namespaces.slug } })
+    .from(repositories)
+    .innerJoin(namespaces, eq(repositories.namespaceId, namespaces.id))
+    .where(condition)
+    .limit(1);
+  return rows[0];
+}
+
 // All repositories owned by a user via namespace memberships, ordered by the
 // user-facing full repository name (`namespace/repo`). This keeps account
 // listings stable even when pushes update repository activity timestamps.
@@ -78,7 +100,7 @@ export async function listRepositoriesForUser(
   }));
 }
 
-// Membership is owner-equivalent in this migration; an `EXISTS` subquery
+// Membership is owner-equivalent. An `EXISTS` subquery
 // lets the same owner page query include private rows only for members.
 export async function listRepositoriesForNamespace(
   db: Db,
@@ -144,8 +166,8 @@ export type UpdateRepositoryVisibilityResult =
   | { ok: true; previous: RepositoryVisibility; current: RepositoryVisibility }
   | { ok: false; reason: "not-found" };
 
-// Caller must verify membership before calling. Returns previous visibility
-// so the caller can decide whether to clear the route KV (privacy hygiene).
+// Caller must verify membership before calling. Returns the previous
+// visibility for the API response.
 export async function updateRepositoryVisibility(
   db: Db,
   repositoryId: string,

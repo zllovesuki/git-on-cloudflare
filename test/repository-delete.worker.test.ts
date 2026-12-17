@@ -4,6 +4,7 @@ import { env } from "cloudflare:workers";
 import { newPrefixedId, getRepoStub } from "@/worker/common";
 import { createDb } from "@/worker/db/d1/client";
 import { findPatGrantForRepo, insertPatWithGrants } from "@/worker/db/d1/dal";
+import { resolveRepositoryRoute } from "@/worker/repositories/route";
 import { routeCacheKey } from "@/worker/repositories/routeCache";
 import { findRepositoryById } from "@/worker/db/d1/dal/repositories";
 import { generatePatPlaintext, hashPatPlaintext } from "@/worker/auth/pat";
@@ -98,6 +99,25 @@ describe("repository-delete consumer", () => {
     const second = await runQueueMessage(message);
     expect(second.acked).toBe(true);
     expect(second.retried).toBe(false);
+  });
+
+  it("keeps the replacement repository reachable when a purge is replayed", async () => {
+    const original = await seedDeletable();
+    const message = deleteMessage(original);
+    expect((await runQueueMessage(message)).acked).toBe(true);
+    const current = await seedRepo(env, {
+      namespaceSlug: original.namespaceSlug,
+      repoSlug: original.repoSlug,
+      userId: original.userId,
+      doName: `repo:${crypto.randomUUID()}`,
+    });
+
+    const replay = await runQueueMessage(message);
+    expect(replay.acked).toBe(true);
+    const route = await resolveRepositoryRoute(env, current.namespaceSlug, current.repoSlug, {
+      mode: "route-cache-only",
+    });
+    expect(route).toMatchObject({ repositoryId: current.repositoryId, doName: current.doName });
   });
 
   it("R2 list failure -> retries the message; D1 already deleted from step 1", async () => {

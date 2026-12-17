@@ -1,6 +1,5 @@
-import { applyD1Migrations } from "cloudflare:test";
 import { env, exports as workerExports } from "cloudflare:workers";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { createDb } from "@/worker/db/d1/client";
 import {
@@ -9,73 +8,18 @@ import {
   insertRepositoryIfNew,
   listPatsForUser,
 } from "@/worker/db/d1/dal";
-import { __test as oidcTest } from "@/worker/auth/oidc";
 
-import { fakeProvider } from "./util/oidcFake";
-import { readAppD1Migrations } from "./util/d1Migrations";
-import {
-  extractSessionToken,
-  oidcTransactionCookieHeader,
-  sessionCookieHeader,
-} from "./util/authCookies";
+import { setupOidcProvider, signIn } from "./util/oidcFake";
+import { ensureD1Migrations } from "./util/d1Setup";
+import { sessionCookieHeader } from "./util/authCookies";
 
-beforeAll(async () => {
-  await applyD1Migrations(env.DB, readAppD1Migrations());
-});
-
-beforeEach(() => {
-  oidcTest.setProviderForTesting(
-    {
-      issuer: env.TESSERA_OIDC_ISSUER,
-      clientId: env.TESSERA_OIDC_CLIENT_ID,
-      clientSecret: env.TESSERA_OIDC_CLIENT_SECRET,
-    },
-    fakeProvider({
-      authorizationEndpoint: "https://auth.example.com/authorize",
-      tokenEndpoint: "https://auth.example.com/token",
-      jwksUri: "https://auth.example.com/.well-known/jwks.json",
-    })
-  );
-});
-
-afterEach(() => {
-  oidcTest.clearProviderCache();
-  oidcTest.setAuthorizationCodeGrantImpl(null);
-});
-
-async function signInAndGetCookie(sub: string, preferredUsername: string): Promise<string> {
-  const state = `state-${sub}`;
-  const cookie = await oidcTransactionCookieHeader(env.TESSERA_OIDC_CLIENT_SECRET, {
-    state,
-    nonce: "n",
-    codeVerifier: "v",
-    redirectUri: "https://example.com/auth/callback",
-    createdAt: Date.now(),
-  });
-  oidcTest.setAuthorizationCodeGrantImpl(async () => {
-    return {
-      access_token: "fake",
-      token_type: "Bearer",
-      claims: () => ({ sub, preferred_username: preferredUsername }),
-    } as unknown as Awaited<ReturnType<typeof import("openid-client").authorizationCodeGrant>>;
-  });
-  const url = new URL("https://example.com/auth/callback");
-  url.searchParams.set("code", "x");
-  url.searchParams.set("state", state);
-  const res = await workerExports.default.fetch(url.toString(), {
-    redirect: "manual",
-    headers: { Cookie: cookie },
-  });
-  expect(res.status).toBe(302);
-  const token = extractSessionToken(res.headers.get("set-cookie"));
-  expect(token).toBeTruthy();
-  return token!;
-}
+beforeAll(() => ensureD1Migrations(env));
+beforeEach(setupOidcProvider);
 
 describe("PAT management endpoints", () => {
   it("creates, lists, and revokes a token; cross-user revoke fails", async () => {
-    const aliceCookie = await signInAndGetCookie("sub-alice", "pat-alice");
-    const bobCookie = await signInAndGetCookie("sub-bob", "pat-bob");
+    const aliceCookie = await signIn("sub-alice", "pat-alice");
+    const bobCookie = await signIn("sub-bob", "pat-bob");
 
     // Create token for Alice scoped to her namespace.
     const create = await workerExports.default.fetch("https://example.com/auth/api/tokens", {
@@ -161,7 +105,7 @@ describe("PAT management endpoints", () => {
   });
 
   it("rejects POST without same-origin Origin header", async () => {
-    const cookie = await signInAndGetCookie("sub-cross", "pat-cross");
+    const cookie = await signIn("sub-cross", "pat-cross");
     const res = await workerExports.default.fetch("https://example.com/auth/api/tokens", {
       method: "POST",
       headers: {
@@ -180,7 +124,7 @@ describe("PAT management endpoints", () => {
   });
 
   it("rejects POST when the namespace is not the viewer's", async () => {
-    const cookie = await signInAndGetCookie("sub-other", "pat-other");
+    const cookie = await signIn("sub-other", "pat-other");
     const res = await workerExports.default.fetch("https://example.com/auth/api/tokens", {
       method: "POST",
       headers: {
@@ -199,7 +143,7 @@ describe("PAT management endpoints", () => {
   });
 
   it("rejects POST when scope is missing from the body", async () => {
-    const cookie = await signInAndGetCookie("sub-no-scope", "pat-no-scope");
+    const cookie = await signIn("sub-no-scope", "pat-no-scope");
     const res = await workerExports.default.fetch("https://example.com/auth/api/tokens", {
       method: "POST",
       headers: {
@@ -220,7 +164,7 @@ describe("PAT management endpoints", () => {
   });
 
   it("rejects POST when level is missing from the body", async () => {
-    const cookie = await signInAndGetCookie("sub-no-level", "pat-no-level");
+    const cookie = await signIn("sub-no-level", "pat-no-level");
     const res = await workerExports.default.fetch("https://example.com/auth/api/tokens", {
       method: "POST",
       headers: {
@@ -240,7 +184,7 @@ describe("PAT management endpoints", () => {
   });
 
   it("rejects POST when level is not 'pull' or 'push'", async () => {
-    const cookie = await signInAndGetCookie("sub-bad-level", "pat-bad-level");
+    const cookie = await signIn("sub-bad-level", "pat-bad-level");
     const res = await workerExports.default.fetch("https://example.com/auth/api/tokens", {
       method: "POST",
       headers: {
@@ -261,7 +205,7 @@ describe("PAT management endpoints", () => {
   });
 
   it("creates a repo-scoped token; list shows repoGrants populated", async () => {
-    const cookie = await signInAndGetCookie("sub-repo-pat", "pat-repo");
+    const cookie = await signIn("sub-repo-pat", "pat-repo");
     // Seed a repository in the viewer's namespace so the create path can
     // resolve `(namespaceSlug, repoSlug)` to a repo row.
     const db = createDb(env.DB);
@@ -321,7 +265,7 @@ describe("PAT management endpoints", () => {
   });
 
   it("rejects POST scope:'repo' when the repo does not exist", async () => {
-    const cookie = await signInAndGetCookie("sub-repo-missing", "pat-rmissing");
+    const cookie = await signIn("sub-repo-missing", "pat-rmissing");
     const res = await workerExports.default.fetch("https://example.com/auth/api/tokens", {
       method: "POST",
       headers: {
@@ -344,7 +288,7 @@ describe("PAT management endpoints", () => {
     // Sign in as user A so the namespace + membership exist, then seed a
     // repo under A's namespace. The owner cookie itself isn't used; we only
     // need its side-effects (user, namespace, membership rows).
-    await signInAndGetCookie("sub-repo-owner", "pat-rowner");
+    await signIn("sub-repo-owner", "pat-rowner");
     const db = createDb(env.DB);
     const ownerNamespace = await findNamespaceBySlug(db, "pat-rowner");
     expect(ownerNamespace).toBeDefined();
@@ -359,7 +303,7 @@ describe("PAT management endpoints", () => {
       updatedAt: Date.now(),
     });
     // Then sign in as user B and try to mint a PAT against A's repo.
-    const intruderCookie = await signInAndGetCookie("sub-repo-intruder", "pat-rintruder");
+    const intruderCookie = await signIn("sub-repo-intruder", "pat-rintruder");
     const res = await workerExports.default.fetch("https://example.com/auth/api/tokens", {
       method: "POST",
       headers: {
@@ -379,7 +323,7 @@ describe("PAT management endpoints", () => {
   });
 
   it("rejects POST scope:'repo' with a malformed repoSlug", async () => {
-    const cookie = await signInAndGetCookie("sub-repo-badslug", "pat-rbadslug");
+    const cookie = await signIn("sub-repo-badslug", "pat-rbadslug");
     const res = await workerExports.default.fetch("https://example.com/auth/api/tokens", {
       method: "POST",
       headers: {

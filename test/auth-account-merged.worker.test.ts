@@ -1,70 +1,12 @@
-import { applyD1Migrations } from "cloudflare:test";
 import { env, exports as workerExports } from "cloudflare:workers";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 
-import { __test as oidcTest } from "@/worker/auth/oidc";
+import { setupOidcProvider, signIn } from "./util/oidcFake";
+import { ensureD1Migrations } from "./util/d1Setup";
+import { sessionCookieHeader } from "./util/authCookies";
 
-import { fakeProvider } from "./util/oidcFake";
-import { readAppD1Migrations } from "./util/d1Migrations";
-import {
-  extractSessionToken,
-  oidcTransactionCookieHeader,
-  sessionCookieHeader,
-} from "./util/authCookies";
-
-beforeAll(async () => {
-  await applyD1Migrations(env.DB, readAppD1Migrations());
-});
-
-beforeEach(() => {
-  oidcTest.setProviderForTesting(
-    {
-      issuer: env.TESSERA_OIDC_ISSUER,
-      clientId: env.TESSERA_OIDC_CLIENT_ID,
-      clientSecret: env.TESSERA_OIDC_CLIENT_SECRET,
-    },
-    fakeProvider({
-      authorizationEndpoint: "https://auth.example.com/authorize",
-      tokenEndpoint: "https://auth.example.com/token",
-      jwksUri: "https://auth.example.com/.well-known/jwks.json",
-    })
-  );
-});
-
-afterEach(() => {
-  oidcTest.clearProviderCache();
-  oidcTest.setAuthorizationCodeGrantImpl(null);
-});
-
-async function signIn(sub: string, preferredUsername?: string): Promise<string> {
-  const state = `state-${sub}`;
-  const cookie = await oidcTransactionCookieHeader(env.TESSERA_OIDC_CLIENT_SECRET, {
-    state,
-    nonce: "n",
-    codeVerifier: "v",
-    redirectUri: "https://example.com/auth/callback",
-    createdAt: Date.now(),
-  });
-  oidcTest.setAuthorizationCodeGrantImpl(async () => {
-    const claims = preferredUsername ? { sub, preferred_username: preferredUsername } : { sub };
-    return {
-      access_token: "fake",
-      token_type: "Bearer",
-      claims: () => claims,
-    } as unknown as Awaited<ReturnType<typeof import("openid-client").authorizationCodeGrant>>;
-  });
-  const url = new URL("https://example.com/auth/callback");
-  url.searchParams.set("code", "x");
-  url.searchParams.set("state", state);
-  const res = await workerExports.default.fetch(url.toString(), {
-    redirect: "manual",
-    headers: { Cookie: cookie },
-  });
-  expect(res.status).toBe(302);
-  const token = extractSessionToken(res.headers.get("set-cookie"));
-  expect(token).toBeTruthy();
-  return token!;
-}
+beforeAll(() => ensureD1Migrations(env));
+beforeEach(setupOidcProvider);
 
 describe("merged /auth/account hub", () => {
   it("renders identity, namespaces, repositories, and the tokens island on one page", async () => {

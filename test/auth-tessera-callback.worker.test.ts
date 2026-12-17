@@ -1,6 +1,6 @@
-import { applyD1Migrations } from "cloudflare:test";
-import { env, exports as workerExports } from "cloudflare:workers";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { env } from "cloudflare:workers";
+import { ClientError } from "openid-client";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { createDb } from "@/worker/db/d1/client";
 import {
@@ -12,78 +12,16 @@ import {
 import { __test as oidcTest } from "@/worker/auth/oidc";
 import { OIDC_TX_COOKIE_HEADER_NAME, SESSION_COOKIE_HEADER_NAME } from "@/worker/auth/cookies";
 
-import { fakeProvider } from "./util/oidcFake";
-import { readAppD1Migrations } from "./util/d1Migrations";
-import { oidcTransactionCookieHeader } from "./util/authCookies";
+import {
+  buildTransactionCookie,
+  callCallback,
+  setupOidcProvider,
+  stubGrantWithClaims,
+} from "./util/oidcFake";
+import { ensureD1Migrations } from "./util/d1Setup";
 
-beforeAll(async () => {
-  await applyD1Migrations(env.DB, readAppD1Migrations());
-});
-
-const REDIRECT_URI = "https://example.com/auth/callback";
-
-function preloadProvider() {
-  oidcTest.setProviderForTesting(
-    {
-      issuer: env.TESSERA_OIDC_ISSUER,
-      clientId: env.TESSERA_OIDC_CLIENT_ID,
-      clientSecret: env.TESSERA_OIDC_CLIENT_SECRET,
-    },
-    fakeProvider({
-      authorizationEndpoint: "https://auth.example.com/oauth2/authorize",
-      tokenEndpoint: "https://auth.example.com/oauth2/token",
-      jwksUri: "https://auth.example.com/.well-known/jwks.json",
-    })
-  );
-}
-
-async function buildTransactionCookie(state: string, nonce: string, codeVerifier: string) {
-  return await oidcTransactionCookieHeader(env.TESSERA_OIDC_CLIENT_SECRET, {
-    state,
-    nonce,
-    codeVerifier,
-    redirectUri: REDIRECT_URI,
-    createdAt: Date.now(),
-  });
-}
-
-type FakeClaims = { sub: string; preferred_username?: string };
-
-function stubGrantWithClaims(claims: FakeClaims, options?: { rejectAs?: "client" | "other" }) {
-  oidcTest.setAuthorizationCodeGrantImpl(async () => {
-    if (options?.rejectAs === "client") {
-      throw new (await import("openid-client")).ClientError("invalid_grant", { cause: claims });
-    }
-    if (options?.rejectAs === "other") {
-      throw new Error("network down");
-    }
-    const tokens = {
-      access_token: "fake-access",
-      token_type: "Bearer",
-      claims: () => ({ sub: claims.sub, preferred_username: claims.preferred_username }),
-    } as unknown as Awaited<ReturnType<typeof import("openid-client").authorizationCodeGrant>>;
-    return tokens;
-  });
-}
-
-async function callCallback(args: { state: string; cookie?: string; code?: string }) {
-  const url = new URL("https://example.com/auth/callback");
-  url.searchParams.set("code", args.code ?? "fake-code");
-  url.searchParams.set("state", args.state);
-  return await workerExports.default.fetch(url.toString(), {
-    redirect: "manual",
-    headers: args.cookie ? { Cookie: args.cookie } : undefined,
-  });
-}
-
-beforeEach(() => {
-  preloadProvider();
-});
-
-afterEach(() => {
-  oidcTest.clearProviderCache();
-  oidcTest.setAuthorizationCodeGrantImpl(null);
-});
+beforeAll(() => ensureD1Migrations(env));
+beforeEach(setupOidcProvider);
 
 describe("/auth/callback", () => {
   it("creates user, namespace, membership, and session for a fresh sub with valid pref-name", async () => {
@@ -182,13 +120,7 @@ describe("/auth/callback", () => {
     const original = env.TESSERA_OIDC_CLIENT_SECRET;
     env.TESSERA_OIDC_CLIENT_SECRET = "";
     try {
-      const url = new URL("https://example.com/auth/callback");
-      url.searchParams.set("code", "anything");
-      url.searchParams.set("state", "state-cfg");
-      const res = await workerExports.default.fetch(url.toString(), {
-        redirect: "manual",
-        headers: { Cookie: cookie },
-      });
+      const res = await callCallback({ state: "state-cfg", code: "anything", cookie });
       expect(res.status).toBe(302);
       expect(res.headers.get("location")).toBe("/auth?error=oidc_unavailable");
       const setCookie = res.headers.get("set-cookie") ?? "";
@@ -246,8 +178,9 @@ describe("/auth/callback", () => {
   });
 
   it("redirects to /auth?error=invalid_id_token when the grant raises ClientError", async () => {
-    const sub = "sub-grant-err";
-    stubGrantWithClaims({ sub }, { rejectAs: "client" });
+    oidcTest.setAuthorizationCodeGrantImpl(async () => {
+      throw new ClientError("invalid_grant", { cause: { sub: "sub-grant-err" } });
+    });
     const cookie = await buildTransactionCookie("state-grant", "n", "v");
     const res = await callCallback({ state: "state-grant", cookie });
     expect(res.status).toBe(302);

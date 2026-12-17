@@ -5,33 +5,44 @@ import type { RouteCacheSyncMessage } from "@/worker/tasks/queue";
 import { listPatGrantsByIds, type PersonalAccessTokenRow } from "@/worker/db/d1/dal";
 import type { Db } from "@/worker/db/d1/client";
 import type { Logger } from "@/worker/common";
+import { reconcileRouteCache } from "@/worker/repositories/routeCache";
 
-// Best-effort enqueue of a `route-cache-sync` task after a D1 mutation that
-// changes ROUTES KV state (repo create, visibility flip, future rename).
-// D1 is canonical and the resolver D1 fallback covers the gap until the
-// queue drains, so a send failure is logged but does not fail the request.
+// D1 has already committed. Anonymous reads need a ROUTES candidate, so on
+// enqueue failure run the same D1-backed repair in this request's waitUntil.
 export function enqueueRouteCacheSync(
   c: AppContext,
   log: Logger,
-  payload: { repositoryId: string; namespaceSlug: string; repoSlug: string }
+  payload: Pick<RouteCacheSyncMessage, "repositoryId" | "namespaceSlug" | "repoSlug">
 ): void {
   const message: RouteCacheSyncMessage = {
     kind: "route-cache-sync",
-    repositoryId: payload.repositoryId,
-    namespaceSlug: payload.namespaceSlug,
-    repoSlug: payload.repoSlug,
+    ...payload,
     enqueuedAt: Date.now(),
   };
-  c.executionCtx.waitUntil(
-    c.env.REPO_TASKS_QUEUE.send(message).catch((error) => {
-      log.warn("route-cache-sync:enqueue-failed", {
-        repositoryId: payload.repositoryId,
-        namespaceSlug: payload.namespaceSlug,
-        repoSlug: payload.repoSlug,
-        error: String(error),
-      });
-    })
-  );
+  const env = c.env;
+  const db = c.var.db;
+  async function publish(): Promise<void> {
+    try {
+      await env.REPO_TASKS_QUEUE.send(message);
+      log.debug("route-cache-sync:enqueued", payload);
+      return;
+    } catch (error) {
+      log.warn("route-cache-sync:enqueue-failed", { ...payload, error: String(error) });
+    }
+    try {
+      await reconcileRouteCache(
+        env,
+        db,
+        payload.namespaceSlug,
+        payload.repoSlug,
+        payload.repositoryId
+      );
+      log.info("route-cache-sync:repaired", payload);
+    } catch (error) {
+      log.error("route-cache-sync:repair-failed", { ...payload, error: String(error) });
+    }
+  }
+  c.executionCtx.waitUntil(publish());
 }
 
 // Build the wire-shape summary that the management UI consumes. Grants are

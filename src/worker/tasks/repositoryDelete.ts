@@ -2,7 +2,7 @@ import { type RepoQueueMessageHandle, type RepositoryDeleteMessage } from "./typ
 
 import { getRepoStub } from "@/worker/common";
 import { deleteRepositoryById } from "@/worker/db/d1/dal";
-import { deleteRouteCacheRecord } from "@/worker/repositories/routeCache";
+import { reconcileRouteCache } from "@/worker/repositories/routeCache";
 import { countSubrequest } from "@/worker/git/operations/limits";
 import { doPrefix } from "@/worker/keys";
 import { createQueueTaskContext, retryQueueMessage } from "./context";
@@ -11,7 +11,7 @@ import { createQueueTaskContext, retryQueueMessage } from "./context";
 // and DO storage clearing. The request handler only authorizes and
 // enqueues; failure of any step retries the message. Keeping D1 deletion
 // in the consumer means a queue send failure cannot orphan storage cleanup,
-// and replay after partial completion still converges to the empty state.
+// and retries finish cleaning up the original storage identity.
 
 const DELETE_RETRY_DELAY_SECONDS = 30;
 // Bounded per-message work so a very large repo cannot exhaust the
@@ -61,13 +61,14 @@ export async function handleRepositoryDeleteMessage(
     return;
   }
 
-  // Step 2: ROUTES KV cleanup at the captured key. The route-cache-sync
-  // consumer is the canonical converger but a repo-delete message captured
-  // these slugs at enqueue time, so dropping them here is safe and avoids
-  // an extra D1 read.
+  // Step 2: another repository may have claimed the slugs since step 1,
+  // especially on a retry after R2 or DO cleanup failed.
   try {
-    await deleteRouteCacheRecord(env, body.namespaceSlug, body.repoSlug);
-    log.info("repo-delete:routes-deleted");
+    await reconcileRouteCache(env, task.db, body.namespaceSlug, body.repoSlug);
+    log.info("repo-delete:routes-reconciled", {
+      namespaceSlug: body.namespaceSlug,
+      repoSlug: body.repoSlug,
+    });
   } catch (error) {
     log.warn("repo-delete:retry", { step: "routes", error: String(error) });
     retryQueueMessage(message, DELETE_RETRY_DELAY_SECONDS);

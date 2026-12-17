@@ -3,6 +3,7 @@ import { env } from "cloudflare:workers";
 
 import { createDb } from "@/worker/db/d1/client";
 import { deleteRepositoryById, updateRepositoryVisibility } from "@/worker/db/d1/dal";
+import { resolveRepositoryRoute } from "@/worker/repositories/route";
 import { putRouteCacheRecord, routeCacheKey } from "@/worker/repositories/routeCache";
 
 import { ensureD1Migrations } from "./util/d1Setup";
@@ -82,6 +83,26 @@ describe("route-cache-sync consumer", () => {
     const result = await runQueueMessage(syncMessage(s));
     expect(result.acked).toBe(true);
     expect(await env.ROUTES.get(s.routeCacheKey)).toBeNull();
+  });
+
+  it("repairs a stale candidate when a deleted repository's slug has been reused", async () => {
+    const original = await seedRepo(env, { namespaceSlug: uniqueNs(), repoSlug: "site" });
+    const delayed = syncMessage(original);
+    await deleteRepositoryById(createDb(env.DB), original.repositoryId);
+    const current = await seedRepo(env, {
+      namespaceSlug: original.namespaceSlug,
+      repoSlug: original.repoSlug,
+      userId: original.userId,
+      doName: `repo:${crypto.randomUUID()}`,
+      skipRouteCache: true,
+    });
+
+    const result = await runQueueMessage(delayed);
+    expect(result.acked).toBe(true);
+    const route = await resolveRepositoryRoute(env, current.namespaceSlug, current.repoSlug, {
+      mode: "route-cache-only",
+    });
+    expect(route?.repositoryId).toBe(current.repositoryId);
   });
 
   it("private -> public flip: re-running sync repopulates ROUTES", async () => {

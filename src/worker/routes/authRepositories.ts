@@ -2,9 +2,8 @@ import { safeParseJsonRequest } from "@/shared/web";
 import { validateSlugForRoute } from "@/shared/slugs";
 import { json, newPrefixedId } from "@/worker/common";
 import {
-  findNamespaceById,
   findNamespaceBySlug,
-  findRepositoryById,
+  findRepositoryListing,
   insertRepositoryIfNew,
   listRepositoriesForUser,
   updateRepositoryVisibility,
@@ -144,16 +143,17 @@ export function registerAuthRepositoryRoutes(router: AppRouter) {
     }
     const visibility = body.visibility;
     const db = c.var.db;
-    const repo = await findRepositoryById(db, repositoryId);
-    if (!repo) {
+    const listing = await findRepositoryListing(db, { id: repositoryId });
+    if (!listing) {
       log.warn("repo-visibility:not-found", { repositoryId });
       return json({ ok: false, reason: "not-found" } as const, 404);
     }
-    if (!(await viewerIsNamespaceMember(db, viewer.userId, repo.namespaceId))) {
+    const { repository, namespace } = listing;
+    if (!(await viewerIsNamespaceMember(db, viewer.userId, repository.namespaceId))) {
       log.warn("repo-visibility:not-member", {
         userId: viewer.userId,
         repositoryId,
-        namespaceId: repo.namespaceId,
+        namespaceId: repository.namespaceId,
       });
       return json({ ok: false, reason: "not-member" } as const, 403);
     }
@@ -162,27 +162,13 @@ export function registerAuthRepositoryRoutes(router: AppRouter) {
       log.warn("repo-visibility:not-found", { repositoryId });
       return json({ ok: false, reason: "not-found" } as const, 404);
     }
-    if (result.previous !== result.current) {
-      // Reconcile ROUTES KV via the queue. The consumer reads D1 at
-      // execution time and converges KV to canonical state, so a
-      // public->private flip drops the route candidate and a
-      // private->public flip puts it. We capture the slugs from the
-      // current row so the consumer can drop any stale captured key as
-      // well as set the canonical key.
-      const namespace = await findNamespaceById(db, repo.namespaceId);
-      if (namespace) {
-        enqueueRouteCacheSync(c, log, {
-          repositoryId,
-          namespaceSlug: namespace.slug,
-          repoSlug: repo.slug,
-        });
-      } else {
-        log.warn("repo-visibility:namespace-missing-for-sync", {
-          repositoryId,
-          namespaceId: repo.namespaceId,
-        });
-      }
-    }
+    // Retrying the same visibility also repairs publication if both the
+    // queue send and direct KV repair failed after an earlier D1 write.
+    enqueueRouteCacheSync(c, log, {
+      repositoryId,
+      namespaceSlug: namespace.slug,
+      repoSlug: repository.slug,
+    });
     log.info("repo-visibility:ok", {
       userId: viewer.userId,
       repositoryId,
