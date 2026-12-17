@@ -2,9 +2,7 @@
 
 [![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/zllovesuki/git-on-cloudflare)
 
-**A Git Smart HTTP v2 server running entirely on Cloudflare Workers** — no VMs, no containers, just Durable Objects and R2.
-
-Host unlimited private Git repositories at the edge with <50ms response times globally. Full Git compatibility, modern web UI, and usage-based pricing that actually makes sense.
+**A Git Smart HTTP server running on Cloudflare Workers.** Host public and private repositories, push and fetch with Git, and browse code and history in the web UI.
 
 > **Upgrade Notice:** The streaming-push closure release removed all legacy receive paths and rollback machinery. If upgrading from a pre-streaming deployment, you **must** first deploy and validate the cutover release (commit `98ad7dd`) before deploying the current version. See `MIGRATION-STREAMING-PUSH.md` for the required deployment sequence.
 
@@ -12,63 +10,53 @@ Host unlimited private Git repositories at the edge with <50ms response times gl
 
 ## Key Features
 
-- **Complete Git Smart HTTP v2 implementation** with pack protocol support (`ls-refs`, `fetch`, side-band-64k, ofs-delta)
+- **Git protocol v2** for `ls-refs` and `fetch`, with Smart HTTP receive-pack for pushes
 - **Strong consistency** via Durable Objects for refs/HEAD (the hard part of distributed Git)
-- **Two-tier caching** reducing latency from 200ms to <50ms for hot paths
+- **Two-tier caching** for public UI data and immutable Git objects
 - **Streaming pack assembly** from R2 with range reads for efficient clones
 - **Streaming push pipeline** with atomic pack ingress and queue-driven compaction
 - **Modern web UI** with Tailwind CSS v4, React SSR, and focused client islands
 - **Interactive merge commit exploration** - expand merge commits to see side branch history
 - **Safer raw views**: `text/plain` for `/raw` by default and same‑origin Referer check for `/rawpath` to prevent hotlinking
 
-## Quick Demo
+## Local development
 
 ```bash
 # Clone the project
 git clone https://github.com/zllovesuki/git-on-cloudflare
 cd git-on-cloudflare
-npm install
+npm ci --ignore-scripts
+cp .dev.vars.example .dev.vars
+npm run db:migrate:local
 
 # Start locally with Vite + Workers SSR (no Docker required)
 npm run dev
-
-# Push any repo to it
-cd /your/existing/repo
-git push http://localhost:8787/test/myrepo main
 ```
 
-Visit `http://localhost:8787/test/myrepo` to browse your code. That's it — you now have a fully functional Git server.
+Configure your tessera OIDC client in `.dev.vars` and register the local
+`/auth/callback` URL with the provider. Open the origin Vite prints, sign in,
+and create a repository and a push token at `/auth/account`. From an existing
+Git repository, use the namespace slug as the Basic username and the token
+as the password. Replace the example origin and slugs with your own.
+
+```bash
+git push http://alice@localhost:5173/alice/example HEAD:refs/heads/main
+```
 
 TSX edits trigger Vite-powered Worker reloads and CSS changes hot-update through the client entry.
 
 ## Technical Architecture
 
-This is a complete Git Smart HTTP v2 server built on Cloudflare's edge primitives:
+Each repository has a Durable Object that publishes refs, HEAD and pack catalog
+changes in a local transaction. Workers stream pack bytes to R2 and use the
+catalog to discover active packs. D1 holds ownership, membership and grants.
+The route cache in KV helps admit anonymous requests. D1 verifies each candidate.
 
-### Core Design
-
-- **Durable Objects** provide linearizable consistency for refs/HEAD without coordination
-- **R2 storage** for pack files and objects with range-read support for streaming
-- **Workers** handle the Git protocol, pack negotiation, smart HTTP transport, and React server rendering
-- **Two-tier caching**: UI responses (60s-1hr TTL), Git objects (1 year, immutable)
-
-### Performance Characteristics
-
-- **Clone speeds**: 10-50 MB/s from any edge location
-- **Push processing**: <5s for typical commits, large pushes handled incrementally
-- **Response times**: <50ms for cached paths, <100ms globally for cold requests
-- **Pack assembly**: Streaming from R2 using `.idx` range reads, with heuristics to load whole packs when beneficial
-- **Centralized pack discovery**: Per-request coalesced discovery (DO metadata + best-effort R2 listing) reduces upstream calls
-- **Memory efficiency**: Streaming implementation with crypto.DigestStream for incremental SHA-1 computation
-
-### Implementation Details
-
-- Complete Git pack protocol v2 with `ls-refs` and `fetch` commands
-- Streaming receive writes packs directly to R2 with atomic metadata commit
-- Tessera OIDC browser sessions and personal access tokens for Git pushes
-- Modern web UI with Tailwind CSS v4, React page components, and worker-side SSR
-- SQLite-backed metadata inside Durable Objects using `drizzle-orm/durable-sqlite`
-- Structured JSON logging with `LOG_LEVEL` (debug/info/warn/error)
+Fetch planning walks commit, tag and tree edges from per-pack `.refs` indexes.
+It passes selected `.idx` positions to the rewriter, which resolves physical
+delta dependencies and streams a self-contained pack. Queue consumers use the
+same rewriter for compaction. See [data flows](docs/data-flows.md) for retry
+behavior and the compatibility path for older packs.
 
 ## Deploy to Production
 
@@ -145,19 +133,40 @@ See `.dev.vars.example` and `wrangler.jsonc` for the complete configuration.
 
 ## Limitations
 
-- 30s CPU limit per request on fetch and receive paths
+- CPU, memory and subrequest limits depend on the deployment. See `wrangler.jsonc` for this Worker's configuration.
+- The scanner accepts up to 300,000 objects in a pack without REF deltas and 250,000 in a pack containing REF deltas. Large individual objects, graph edges and concurrent requests also consume isolate memory. The [domain upload limit](https://developers.cloudflare.com/workers/platform/limits/#request-and-response-limits) can prevent a large push from reaching the Worker.
 - HTTP(S) only, no SSH protocol support
 - No server-side hooks yet
-- Thin-pack is not advertised; clients receive thick packs (side-band-64k, ofs-delta)
+- Fetch sends self-contained packs and supports full histories. Shallow and filtered fetches are unsupported.
 
-## Development
+## Tests
 
 ```bash
-npm install
-npm run dev             # Start local server
-npm run test:workers    # Run Vitest tests
-npm run test:auth       # Run Auth DO tests
-npm run test            # Run Node Vitest unit tests
+npm run typecheck       # Generate binding types and check both application and tests
+npm run test            # Node unit tests
+npm run test:workers    # Local Worker integration tests
+npm run test:auth       # Dedicated Git authentication suite
+```
+
+The default suite includes a small criss-cross merge. To exercise graph
+planning over 20,480 linear commits and a 64-branch history, opt in explicitly.
+These tests measure in-memory graph work and validate exact object sets.
+They do not measure network latency or end-to-end pack throughput.
+
+```bash
+GRAPH_SCALE=1 npm run test -- --maxWorkers=1 test/graph-scale.test.ts
+```
+
+To compare the generated index byte-for-byte with Git's, set
+`PACK_INDEXER_FIXTURE` to a self-contained `.pack` file with a matching `.idx`
+beside it. Both commands report object counts, byte sizes, elapsed times and
+indexer subrequests. The Worker test skips this check by default. Setting
+`PACK_INDEXER_FIXTURE=1` selects the 42 MiB pair under `uncommitted-fixture/`,
+which is also the default when running the Node script directly.
+
+```bash
+PACK_INDEXER_FIXTURE=/path/to/pack-example.pack npm run test:workers -- --maxWorkers=1 test/pack-indexer-fixture.worker.test.ts
+PACK_INDEXER_FIXTURE=/path/to/pack-example.pack node_modules/.bin/tsx test/scripts/validate-fixture-indexer.ts
 ```
 
 ## License

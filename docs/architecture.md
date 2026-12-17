@@ -1,108 +1,31 @@
-# Architecture Overview
+# Architecture overview
 
-This project implements a Git Smart HTTP v2 server on Cloudflare Workers using a hybrid of Durable Objects (DO) and R2.
+The Worker serves Git Smart HTTP and renders the repository browser. D1 owns identity and access. Each repository has a Durable Object (DO) that owns refs, HEAD and the active pack catalog. The Worker reads and writes Git pack data directly in R2.
 
-## Module Structure
+## Request routing
 
-The codebase is organized into focused modules with `index.ts` export files:
+[The Worker entry point](../src/worker/index.ts) registers Hono routes for Git, admin APIs and authentication before the general repository browser. Keep `/auth` ahead of the `/:owner` route. The Worker owns HTML routes. The `ASSETS` binding serves Vite output with HTML handling disabled.
 
-- **`/git`** - Core Git functionality
-  - `operations/` - Git operations (upload-pack, receive-pack)
-  - `core/` - Protocol handling, pkt-line, readers
-  - `pack/` - Pack assembly, indexing
-- **`/do`** - Durable Objects
-  - `repo/repoDO.ts` - Repository Durable Object (per-repo authority)
-- **`/auth`** - Authentication module
-  - Tessera OIDC, sealed browser sessions, and Git PAT verification
-- **`/cache`** - Two-tier caching system
-  - UI layer caching (JSON responses)
-  - Git object caching (immutable objects)
-- **`/web`** - Web UI utilities
-  - `format.ts` - Content formatting helpers
-  - `render.ts` - Page rendering
-  - `templates.ts` - React view compatibility shim
-- **`/ui`** - React SSR UI layer
-  - `server/` - Document shell, manifest resolution, render registry
-  - `pages/` - Route-level React page components
-  - `components/` - Shared server-rendered UI building blocks
-  - `islands/` - Small client-side interactive modules
-  - `client/entry.tsx` - Browser entry for CSS and islands
-- **`/common`** - Shared utilities
-  - `compression.ts`, `hex.ts`, `logger.ts`, `response.ts`, `stub.ts`, `progress.ts`
-- **`/routes`** - HTTP route handlers
-  - `git.ts` - Git protocol endpoints (upload-pack, receive-pack)
-  - `ui.ts` - Web UI routes for browsing repos
-  - `auth.ts` - Authentication UI and API endpoints
-  - `admin.ts` - Repository admin routes
+[Request middleware](../src/worker/routes/hono.ts) creates one D1 session, request ID, logger factory, cache context and subrequest limiter. Pushes and the OIDC callback start on the primary. Fetches and other reads can use an incoming D1 bookmark. When the bookmark advances, the middleware returns it in a header and cookie.
 
-## Core Components
+[Repository resolution](../src/worker/repositories/route.ts) checks the requested slugs and storage identity against D1. Anonymous repository reads require a matching `ROUTES` KV candidate. A signed-in browser or a Git client supplying a Basic password can use D1 fallback. Git fallback requires a verified personal access token (PAT).
 
-### Worker Entry (`src/index.ts`)
+Tessera OIDC establishes a browser session. Private repository pages and admin operations require namespace membership. Mutating admin requests also require a same-origin check. Git uses HTTP Basic with the namespace slug as username and a PAT as password. Every push requires a push grant.
 
-- Routes for Git endpoints, admin JSON, and the web UI
-- Integrates all route handlers via AutoRouter
+## Git and storage
 
-### Repository DO (`src/do/repo/repoDO.ts`)
+| Component                                        | Responsibility                                                                                                         |
+| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| [Git routes](../src/worker/routes/git.ts)        | Authenticate requests and dispatch discovery, upload-pack and receive-pack. Git URLs accept an optional `.git` suffix. |
+| [Repository DO](../src/worker/do/repo/repoDO.ts) | Serve metadata snapshots and publish receive and compaction results through typed RPCs and local storage transactions. |
+| [Object store](../src/worker/git/object-store/)  | Locate objects in active indexes, read packed entries and resolve delta bases.                                         |
+| [Pack code](../src/worker/git/pack/)             | Scan incoming packs, build indexes and assemble outgoing packs for fetch and compaction.                               |
+| [Queue consumers](../src/worker/tasks/)          | Compact packs, remove superseded artifacts, rebuild reference indexes, reconcile public routes and purge repositories. |
 
-- Metadata authority for a single repo. The data plane lives in R2 packs.
-- Typed RPC methods (selected):
-  - `listRefs()`, `setRefs()`, `getHead()`, `setHead()`, `getHeadAndRefs()`
-  - `beginReceive()`, `finalizeReceive()`, `abortReceive()` — receive lease lifecycle
-  - `beginCompaction()`, `commitCompaction()` — queue-driven pack compaction
-  - `getActivePackCatalog()` — pack catalog snapshot for worker-local reads
-- Push: the Worker writes `.pack` and `.idx` to R2, then commits refs and pack-catalog metadata atomically through typed DO RPCs. One active receive lease at a time; concurrent pushes receive `503 Retry-After: 10`.
-- Pack metadata lives in `pack_catalog` (SQLite). Exact pack membership lives in `.idx` files in R2.
+The DO alarm clears expired leases, retries pending compaction work and handles idle cleanup. [Storage](./storage.md) describes the publication and recovery rules.
 
-### Ownership And Auth
+## Repository browser
 
-- D1 stores users, namespaces, memberships, repositories, PATs, and grants.
-- Tessera OIDC signs users into sealed local browser sessions.
-- Git push uses HTTP Basic where the username matches the namespace slug and the password is a PAT with push access.
+[UI routes](../src/worker/routes/ui/) prepare page data and pass it through `renderUiDocumentResponse()`. The [view registry](../src/client/server/registry.tsx) chooses the React page and client entrypoints. The Worker streams server-rendered HTML. Vite builds the [browser entrypoints](../src/client/entrypoints.ts) that hydrate interactive components such as the ref picker and merge expander.
 
-### Caching Layer (`src/cache/`)
-
-- **UI Cache**: 60s for HEAD/refs, 5min for README, 1hr for tag commits
-- **Object Cache**: Immutable Git objects cached for 1 year
-- **Pack discovery and memoization**: `src/git/object-store/catalog.ts#loadActivePackCatalog()` loads the active pack catalog through the Repo DO once per request and memoizes the snapshot in `RequestMemo`.
-- **Per-request limiter and soft budget**: All DO/R2 calls in read and upload paths use a concurrency limiter and a soft subrequest budget to avoid hitting platform limits.
-
-### Durable Objects SQLite (drizzle-orm)
-
-- The Repository DO maintains a small SQLite database using `drizzle-orm/durable-sqlite` for metadata that benefits from indexed lookups and batch queries.
-- Migrations run during DO initialization via `migrate(db, migrations)` and Wrangler `new_sqlite_classes` (see `wrangler.jsonc` and `drizzle.config.ts`).
-- Tables:
-  - `pack_catalog(pack_key, ...)` — authoritative pack metadata: key, state, tier, sequence range, object count, byte sizes, creation/supersession timestamps. Drives both read-path discovery and compaction planning.
-- Access policy: all SQLite operations must go through the DAL (`src/do/repo/db/dal.ts`). Avoid raw drizzle queries outside the DAL.
-- Repository listing and authorization come from D1. `ROUTES` KV is only a non-sensitive route candidate cache.
-
-### Static assets and UI rendering (env.ASSETS + React SSR)
-
-- React page components are rendered on the Worker through `renderToReadableStream()` in `src/client/server/render.tsx`.
-- Route handlers call `renderUiView()` and the view registry in `src/client/server/registry.tsx` so SSR pages and fragments share one rendering path.
-- Client assets are split across `src/client/entries/*.ts`, with `src/client/entries/styles.ts` loading shared UI CSS and route-specific entrypoints mounting only the islands each page needs.
-- Production assets are built by Vite and served through the `ASSETS` binding using the generated manifest (`dist/client/manifest.json`).
-- Development runs through the Cloudflare Vite plugin so Worker code, TSX, and CSS all participate in the same hot-reload pipeline.
-- Assets config uses `html_handling: "none"` so the Worker controls routes like `/auth` without the assets layer intercepting them.
-
-## Background processing and alarms
-
-- The repo DO `alarm()` handles:
-  - Lightweight lease cleanup (expired receive/compaction leases)
-  - Compaction queue re-arm when `compactionWantedAt` is set
-  - Idle cleanup (purge empty repos after idle timeout)
-- Helpers:
-  - `rearmCompactionQueueFromAlarm()` - Triggers compaction when requested
-  - `handleIdleAndMaintenance()` - Manages idle cleanup and alarm scheduling
-  - `shouldCleanupIdle()` - Determines if cleanup is needed
-  - `performIdleCleanup()` - Executes cleanup
-  - `purgeR2Mirror()` - Handles R2 cleanup
-
-## Logging
-
-- Structured JSON logs are emitted with a minimal logger. Set `LOG_LEVEL` to `debug|info|warn|error` to control verbosity.
-
-See also:
-
-- [Storage model](./storage.md)
-- [Data flows](./data-flows.md)
-- Top-level `README.md` for development and testing commands.
+See [data flows](./data-flows.md) for request behavior and [caching](./caching.md) for visibility and freshness rules.

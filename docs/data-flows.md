@@ -1,62 +1,45 @@
-# Data Flows
+# Data flows
 
-This document describes the primary data flows of the server: pushing (receive-pack), fetching (upload-pack), and the Web UI blob views.
+Git clients discover each service with `GET /:owner/:repo/info/refs?service=...`. The [Git routes](../src/worker/routes/git.ts) resolve the repository and check access on both discovery and POST requests.
 
-## Push (git-receive-pack)
+## Push
 
-1. Client sends `POST /:owner/:repo/git-receive-pack`
-2. Worker acquires a receive lease via `beginReceive()` RPC. If a lease is already active, returns `503 Retry-After: 10`.
-3. Worker parses pkt-line commands and the packfile payload from the request body.
-4. Worker writes the `.pack` to R2, builds `.idx` inline, and writes it to R2.
-5. Worker commits refs and pack-catalog metadata atomically via `finalizeReceive()` RPC.
-6. Returns a pkt-line `report-status` response with sideband progress.
+1. Receive-pack discovery advertises current refs and capabilities. On `POST /:owner/:repo/git-receive-pack`, the Worker calls `beginReceive()` for a lease, refs and the active pack catalog. A concurrent push receives HTTP 503 with a ten-second retry delay.
+2. The Worker reads the command section and checks ref names and expected old object IDs. Delete-only pushes skip pack upload.
+3. For other updates the [receive pipeline](../src/worker/git/receive/pipeline.ts) stages the pack in R2. A known body length allows a fixed-length stream. An unknown length uses multipart upload with a reusable part buffer. The indexer checks the pack, resolves deltas and prepares the index and logical graph. For an offset-only delta graph it computes how long each compressed base is needed. If those spans fit the replay budget, it keeps them through their last dependent and can reconstruct evicted objects without another storage read. Other packs use a bounded range cache.
+4. The [connectivity check](../src/worker/git/pack/indexer/connectivity.ts) follows staged objects reachable from the updated tips, including tag targets, all commit parents and nested trees. Gitlinks point into other repositories and are excluded. Each edge checks its target kind. The walk can stop at an already verified row. Otherwise it follows older edges through the matching graph, reading actual objects for legacy packs without one. A push can supply missing descendants of a previously unreferenced object. Only a successful receive records the verified rows in the new `.refs` file.
+5. For a valid zero-object pack the Worker removes the staged bytes and publishes only the ref updates. The DO rechecks the lease and ref expectations in `finalizeReceive()`. It publishes the pack and ref changes together or rejects the update. [Publication recovery](./storage.md#publication-and-recovery) handles lost replies.
 
-### Metadata maintained by the DO
+The response honors `report-status`, `side-band-64k` and `quiet`. A sideband response can start before publication. Check the Git status report for the final outcome.
 
-- SQLite tables (embedded in the DO):
-  - `pack_catalog(pack_key, ...)` — authoritative pack metadata for read-path discovery and compaction
+## Fetch
 
-## Fetch (git-upload-pack v2)
+Upload-pack advertises protocol v2. On `POST /:owner/:repo/git-upload-pack`, `ls-refs` reads HEAD and refs directly from the DO. It supports prefix filtering and optional tag peeling.
 
-1. Client sends capability advertisement request: `GET /:owner/:repo/info/refs?service=git-upload-pack`
-2. For `POST /:owner/:repo/git-upload-pack` with a v2 body:
-   - `ls-refs` command: reads the DO via RPC (`getHead()` and `listRefs()`) and responds with HEAD + refs
-   - `fetch` command:
-     - Negotiation phase (`done=false`): server returns an acknowledgments block only (ACK/NAK), no `packfile` section
-     - Parses wants/haves and computes minimal closure using frontier-subtract approach with stop sets
-     - Loads the active pack catalog via `src/git/object-store/catalog.ts#loadActivePackCatalog()`, memoized per request with limiter + soft budget
-     - **Streaming pack assembly** (no buffering):
-       - Single-pack: `streamPackFromR2()` streams directly from R2 with backpressure
-       - Multi-pack union: `streamPackFromMultiplePacks()` with proper delta resolution
-       - Uses `crypto.DigestStream` for incremental SHA-1 computation
-       - Emits sideband-64k with progress messages on channel 2
-     - If repository has no packs, returns `503` with `Retry-After: 5`
-     - If closure traversal times out, tries a safe multi-pack union based on recent packs
+A `fetch` round without `done` returns acknowledgments or `NAK`, then a flush. The server expects complete client history and rejects shallow, deepen and filter arguments.
 
-## Web UI blob views
+For a final request with wants, the [fetch planner](../src/worker/git/operations/fetch/plan.ts) uses one newest-first catalog snapshot. A request with haves starts with at most two packs. If a wanted object or required edge is missing, the planner doubles the loaded prefix until it can decide or has exhausted the catalog. It uses [cached exact bitmaps](./caching.md#request-and-isolate-memory) when available. Otherwise it uses the matching `.refs` files to [walk the Git graph](../src/worker/git/operations/fetch/refClosure.ts). It follows tag targets and every merge parent, then compares trees by object ID. Evidence from client haves lets the planner skip shared history and unchanged subtrees. A limit on exploring common ancestry can cause extra objects to be sent.
 
-- `GET /:owner/:repo/blob?ref=...&path=...` (preview)
-  - Resolves path to an OID via pack-first reads through the worker-local object store
-  - If the file is "too large" (configurable threshold), shows a friendly message and links to raw
-  - If not too large, fetches the object and renders text (with simple binary detection)
+The planner passes selected pack positions to the [rewriter](../src/worker/git/pack/rewrite.ts). The rewriter adds required delta bases and resolves duplicate encodings so the pack is self-contained. It orders bases before deltas and computes output offsets in one pass. Physical REF bases can require older indexes even after the logical walk finishes. Clients that omit `ofs-delta` receive reference deltas in place of offset deltas.
 
-- `GET /:owner/:repo/raw?oid=...&name=...` (raw)
-  - Reads the object via pack-first store, decompresses, and streams
-  - Uses `Content-Disposition: inline` by default (add `&download=1` to force attachment)
-  - Uses `text/plain; charset=utf-8` for safety (prevents HTML/JS execution)
+When the client accepts offset deltas and the selection covers every physical row of the complete catalog exactly once, the Worker can stream the original entry regions oldest first. Offsets relative to a base in the same pack stay valid. A single pack retains its trailer. Combining packs requires a new header and digest. Partial catalogs, duplicates and omitted objects use the general rewriter.
 
-## Merge commit exploration
+The response streams pack bytes on sideband channel 1 and optional progress on channel 2. Consumer demand controls reads. Cancellation stops the stream.
 
-- `GET /:owner/:repo/commits` (main page)
-  - Displays commit history with expandable merge commits
-  - Merge commits show a badge and are clickable to expand side branch history
-- `GET /:owner/:repo/commits/fragments/:oid` (AJAX fragment)
-  - Called when user clicks a merge commit row
-  - Uses `listMergeSideFirstParent()` to traverse non-mainline parents
-  - Algorithm:
-    1. Probe mainline (parents[0]) to build a stop set
-    2. Initialize frontier with side parents (parents[1..])
-    3. Priority queue traversal by author date (newest first)
-    4. Stop when: reached limit, hit mainline, timeout, or scan limit
-  - Returns HTML fragment with commit rows for dynamic insertion
-  - No caching at UI level (dynamic content)
+### Fetch failures
+
+| Condition                                                                                       | Response                                                                                                    |
+| ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Failed ref RPC, empty active catalog on final fetch, or missing required index before streaming | HTTP 503 with a five-second retry delay                                                                     |
+| Unknown want in a ready snapshot                                                                | Git `ERR` packet before pack output                                                                         |
+| Missing or invalid `.refs`                                                                      | Schedule a rebuild and return HTTP 503 with a ten-second retry delay, subject to the clone exception below. |
+| Missing required graph edge or exhausted traversal budget                                       | HTTP 503 with a ten-second retry delay                                                                      |
+| Assembly failure after response headers                                                         | Fatal message on channel 3 without the success flush                                                        |
+
+A client with no haves can still clone when the only problem is missing `.refs` files. While the rebuild is pending, the server can send the deduplicated union of all active indexes. This may include objects outside the requested history. A stale or corrupt sidecar prevents this fallback.
+
+## Browsing
+
+The overview resolves the README against the same tip as the branch list. Tree and blob routes share preview rendering. Oversized blobs get raw links. `/raw` serves a blob by object ID as plain text, with `download=1` for an attachment. `/rawpath` resolves a ref and path and checks the referring host. Full blobs can stream through decompression. Delta blobs may require reconstruction in memory.
+
+The commits page follows first parents. Older links carry the original tip and a cursor for the next parent. Numbered links can skip commits using validated `.refs` data, falling back to reading commits when needed. Expanding a merge requests JSON from `/commits/fragments/:oid` under the repository URL. The bounded preview follows first parents from each side branch and stops at known mainline commits.

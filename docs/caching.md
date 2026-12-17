@@ -1,132 +1,34 @@
-# Caching Strategy
+# Caching
 
-git-on-cloudflare implements a two-tier caching strategy to optimize performance and reduce load on Durable Objects and R2.
+[Repository access checks](../src/worker/repositories/route.ts) run before repository data is served. The `ROUTES` KV binding holds candidates for public paths. D1 supplies current visibility and verifies that the path still belongs to the same repository. Route sync and purge jobs look up the current occupant so a delayed job can repair a reused path.
 
-## Two-Tier Cache Architecture
+## Shared Worker caches
 
-### 1. UI Layer Cache (`git-on-cf:json`)
+[Cache helpers](../src/worker/cache/cache.ts) use synthetic same-origin GET keys scoped by the repository's `doName`. Private requests bypass reads and writes in both named caches. Public cache writes run in the background and can fail without failing the request.
 
-Caches JSON responses for web UI operations. Keys are synthetic same-origin GET requests under a private `/_cache/*` path, with parameters encoded as query strings:
+The `git-on-cf:json` cache holds data used to build pages. Every key includes the repository identity.
 
-- **HEAD/refs**: 60 seconds
-  - Repository refs and HEAD state
-  - Key path: `/_cache/refs?repo=<doName>`
-- **Tree listings / blob metadata**: 60s for trees, 300s for blob metadata (TTL depends on result type)
-  - Directory contents (trees) and small blob previews
-  - Key path: `/_cache/tree?repo=<doName>&ref=<ref>&path=<path>`
-- **README content**: 5 minutes
-  - Rendered README markdown (raw markdown is rendered client-side)
-  - Key path: `/_cache/readme?repo=<doName>&ref=<ref>`
-- **Commits**: Variable TTL
-  - Branch commits: 60 seconds; Tag/OID commits: 1 hour (immutable)
-  - Key path: `/_cache/commits?repo=<doName>&ref=<ref>&page=<n>`
+| Key path               | Additional inputs                        | Lifetime                               |
+| ---------------------- | ---------------------------------------- | -------------------------------------- |
+| `/_cache/refs`         | None                                     | 1 minute                               |
+| `/_cache/tree`         | Ref, path and format version             | 1 minute for directories only          |
+| `/_cache/readme`       | Tip object ID                            | 5 minutes                              |
+| `/_cache/commits`      | Starting object ID, page size and offset | 1 hour                                 |
+| `/_cache/commit-diff`  | Commit ID and format version             | 1 day for complete results             |
+| `/_cache/commit-patch` | Commit ID, path and format version       | 1 day unless the result is `not_found` |
 
-### 2. Git Object Cache (`git-on-cf:objects`)
+Git discovery and `ls-refs` bypass the UI ref cache. A failed ref RPC returns an error without writing a cache entry. A successful read can describe an empty repository with an unborn HEAD.
 
-Caches immutable Git objects:
+The `git-on-cf:objects` cache stores Git payload bytes under `/_cache/obj/<doName>/<oid>` for one year. Entries carry the Git type and uncompressed size. Preview readers can decline an oversized blob without consuming the cached body. Raw downloads can stream a hit. On a miss, the download reads the pack directly and avoids buffering a second copy for a cache write.
 
-- **Separate namespace** for binary Git objects
-- **1 year TTL** with immutable headers
-- **Objects cached**: commits, trees, blobs
-- **Key format**: `/_cache/obj/:owner/:repo/:oid`
+## Request and isolate memory
 
-## Implementation Details
+A request shares its limiter, subrequest budget and repository-specific memo through `CacheContext`. The memo coalesces catalog and index loads. Independent reads of the same object with the same size limit can share a pending result. Recursive delta reads track physical pack positions and can try another copy when a base is missing or a cycle is detected. Failed candidates stay local to that walk.
 
-### Cache Namespaces
+The isolate keeps separate bounded caches of parsed `.idx` and `.refs` views. Index keys include the pack key and size. Reference views use the pack key, pack size and index checksum. Large reference files are read incrementally. Compact pages retain local indexes and a dictionary for external targets. Repeated target IDs in version 1 files are interned while reading. A view that exceeds its cache budget can still be used by the current request. The DO catalog determines which packs are active.
 
-- **`git-on-cf:json`** - For JSON payloads (UI responses)
-- **`git-on-cf:objects`** - For binary git objects
+A [reachability bitmap](../src/worker/git/operations/fetch/bitmaps.ts) records one bit per physical row selected by a complete single-tip walk without haves. The isolate retains up to 1 MiB across 128 tips. A hit requires the identical ordered catalog with matching pack keys, sizes, counts and index checksums. An incremental hit also requires a matching bitmap for every have. A change to the packset causes a miss. The cache never stores partial walks, legacy index unions or extra physical delta bases.
 
-### Cache Key Functions
+## HTTP responses
 
-```typescript
-// UI cache keys - builds same-origin GET request
-buildCacheKeyFrom(req: Request, pathname: string, params: Record<string, string>)
-// Example: buildCacheKeyFrom(req, "/_cache/commits", { ref: "main" })
-
-// Object cache keys
-buildObjectCacheKey(req: Request, repoId: string, oid: string)
-// Returns: "/_cache/obj/:repoId/:oid"
-```
-
-### Cache Operations
-
-```typescript
-// JSON caching
-await cacheGetJSON<T>(keyReq: Request): Promise<T | null>
-await cachePutJSON(keyReq: Request, payload: unknown, ttlSeconds: number)
-
-// Object caching
-await cacheGetObject(keyReq: Request): Promise<{ type: string; payload: Uint8Array } | null>
-await cachePutObject(keyReq: Request, type: string, payload: Uint8Array)
-
-// Helper patterns with ctx.waitUntil support
-await cacheOrLoad<T>(cacheKey, loader, ctx?: ExecutionContext)
-await cacheOrLoadJSON<T>(cacheKey, loader, ttl, ctx?: ExecutionContext)
-await cacheOrLoadJSONWithTTL<T>(cacheKey, loader, ttlResolver: (v: T) => number, ctx?: ExecutionContext)
-```
-
-### CacheContext Interface
-
-```typescript
-interface CacheContext {
-  req: Request;
-  ctx: ExecutionContext;
-  // Optional per-request memoization (see RequestMemo below)
-  memo?: RequestMemo;
-}
-```
-
-The CacheContext interface combines Request and ExecutionContext for operations that need both. While the cache functions themselves take Request directly, the CacheContext is used in higher-level code (like UI routes) to pass both values together when calling git functions that may cache results.
-
-#### RequestMemo (per-request memoization)
-
-`CacheContext` may include an optional `memo` used to coalesce upstream work and share budgets within a single Worker request:
-
-- `refs?: Map<oid, string[]>` — parsed references for objects (commit → [tree, parents], tree → [entries])
-- `repoId?: string` — pins request-scoped memo entries to a single repository
-- `packCatalog?: PackCatalogRow[]` and `packCatalogPromise?: Promise<PackCatalogRow[]>` — active pack catalog snapshot and in-flight coalescing
-- `idxViews?: Map<packKey, IdxView>` and `idxViewPromises?: Map<key, Promise<IdxView | undefined>>` — parsed `.idx` views and in-flight loads
-- `packedObjects?: Map<oid, PackedObjectResult | null>` and `packedObjectPromises?: Map<oid, Promise<PackedObjectResult | undefined>>` — worker-local packed object reads
-- `objects?: Map<oid, { type, payload } | undefined>` — memoized object payloads reused across higher-level readers
-- `subreqBudget?: number` — soft subrequest budget for upstream calls
-- `flags?: Set<string>` — per-request guardrails and log throttles (e.g., `no-cache-read`, `closure-timeout`)
-- `limiter?: { run(label, fn) }` — per-request concurrency limiter for DO/R2 calls
-
-### Pack discovery and memoization (no KV)
-
-Reads avoid KV entirely. Instead, the worker-local object store loads the active pack catalog through `src/git/object-store/catalog.ts#loadActivePackCatalog()` and memoizes that snapshot per request:
-
-- Reads the authoritative active pack catalog from the repo Durable Object.
-- Coalesces concurrent discovery calls within the same request using a per-request promise in `RequestMemo`.
-- Applies a per-request concurrency limiter and soft subrequest budget to keep DO/R2 calls bounded.
-
-Callers (e.g., `readLooseObjectRaw()` and upload-pack assemblers) reuse the memoized catalog through the same `CacheContext.memo`, avoiding duplicate metadata calls during a request.
-
-## Performance Impact
-
-- **Latency reduction**: From 200-500ms to <50ms for cached objects
-- **DO/R2 calls**: Massive reduction in backend calls
-- **Edge performance**: Content served from Cloudflare's global cache
-- **Cost savings**: Fewer Durable Object invocations and R2 reads
-
-## Cache Invalidation
-
-### UI Cache
-
-- Short TTLs (60s-5min) ensure freshness
-- Branch/HEAD changes visible within 1 minute
-- README updates visible within 5 minutes
-
-### Object Cache
-
-- Git objects are immutable by design
-- No invalidation needed
-- 1 year TTL with proper cache headers
-
-## Best Practices
-
-1. **Always pass CacheContext** when available in route handlers
-2. **Use appropriate TTLs** based on data mutability
-3. **Separate namespaces** prevent key collisions
-4. **Include repo scope** in cache keys for isolation
+Signed-in pages use `no-store`. Anonymous owner listings may be cached briefly and vary by cookie. Private repository data and receive-pack responses use `no-store`. Public raw URLs pinned to an object ID are immutable. A public raw path using a branch or tag requires revalidation because its target can change.
