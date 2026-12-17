@@ -13,6 +13,8 @@ import { SequentialReader } from "@/worker/git/pack/indexer/resolve/reader";
 import { readPackHeaderExFromBuf, readPackRange } from "../packMeta";
 
 export const HEADER_READ_BYTES = 128;
+export const PACK_HEADER_BYTES = 12;
+export const PACK_TRAILER_BYTES = 20;
 export const DEFAULT_CHUNK_SIZE = 4_194_304;
 export const WHOLE_PACK_MAX_BYTES = 8 * 1024 * 1024;
 export const WHOLE_PACK_TOTAL_BUDGET = 32 * 1024 * 1024;
@@ -36,7 +38,7 @@ export type RewriteOptions = {
   countSubrequest: (n?: number) => boolean | void;
   onProgress?: (msg: string) => void;
   failure?: RewriteFailureRecorder;
-  /** Compaction makes non-source packs available in catalog order only when needed. */
+  /** A partial snapshot may need additional catalog packs to resolve REF_DELTA bases. */
   loadNextFallbackPack?: () => Promise<OrderedPackSnapshotEntry | undefined>;
 };
 
@@ -52,10 +54,8 @@ export type RewriteOptions = {
 export interface SelectionTable extends SelectedPackEntries {
   capacity: number;
 
-  /* Physical source spans follow the pack slots and entry indices. */
+  /* Cache starts for sorting. The immutable index owns OIDs and end offsets. */
   offsets: Float64Array;
-  nextOffsets: Float64Array;
-  oidsRaw: Uint8Array; // capacity * 20, selected object OIDs
 
   /* header data — set during header-read pass */
   typeCodes: Uint8Array;
@@ -70,8 +70,8 @@ export interface SelectionTable extends SelectedPackEntries {
   ofsPinned: Uint8Array; // 1 = exact pack position is required by an OFS_DELTA child
   syntheticPayloads: Array<Uint8Array | undefined>; // compressed full-object payloads by sel
 
-  /* Output layout, assigned once in base-before-delta order. */
-  outputOffsets: Float64Array;
+  /* Output layout is bounded to 32 bits, even when source offsets are wider. */
+  outputOffsets: Uint32Array;
   outputOrder: Uint32Array; // topology-sorted selection indices
 }
 
@@ -82,8 +82,6 @@ export function allocateSelectionTable(capacity: number): SelectionTable {
     packSlots: new Uint32Array(capacity),
     entryIndices: new Uint32Array(capacity),
     offsets: new Float64Array(capacity),
-    nextOffsets: new Float64Array(capacity),
-    oidsRaw: new Uint8Array(capacity * 20),
     typeCodes: new Uint8Array(capacity),
     headerLens: new Uint16Array(capacity),
     payloadLens: new Float64Array(capacity),
@@ -93,7 +91,7 @@ export function allocateSelectionTable(capacity: number): SelectionTable {
     queuedForHeader: new Uint8Array(capacity),
     ofsPinned: new Uint8Array(capacity),
     syntheticPayloads: new Array<Uint8Array | undefined>(capacity),
-    outputOffsets: new Float64Array(capacity),
+    outputOffsets: new Uint32Array(capacity),
     outputOrder: new Uint32Array(capacity),
   };
 }
@@ -115,26 +113,17 @@ export function growSelectionTable(table: SelectionTable): void {
   table.packSlots = grow(table.packSlots, Uint32Array, next);
   table.entryIndices = grow(table.entryIndices, Uint32Array, next);
   table.offsets = grow(table.offsets, Float64Array, next);
-  table.nextOffsets = grow(table.nextOffsets, Float64Array, next);
   table.typeCodes = grow(table.typeCodes, Uint8Array, next);
   table.headerLens = grow(table.headerLens, Uint16Array, next);
   table.payloadLens = grow(table.payloadLens, Float64Array, next);
+  table.sizeVarBuf = grow(table.sizeVarBuf, Uint8Array, next * 5);
   table.sizeVarLens = grow(table.sizeVarLens, Uint8Array, next);
-  table.outputOffsets = grow(table.outputOffsets, Float64Array, next);
+  table.outputOffsets = grow(table.outputOffsets, Uint32Array, next);
   table.outputOrder = grow(table.outputOrder, Uint32Array, next);
 
   table.queuedForHeader = grow(table.queuedForHeader, Uint8Array, next);
   table.ofsPinned = grow(table.ofsPinned, Uint8Array, next);
   table.syntheticPayloads.length = next;
-
-  // sizeVarBuf is capacity * 5
-  const oldSvBuf = table.sizeVarBuf;
-  table.sizeVarBuf = new Uint8Array(next * 5);
-  table.sizeVarBuf.set(oldSvBuf);
-
-  const oldOidsRaw = table.oidsRaw;
-  table.oidsRaw = new Uint8Array(next * 20);
-  table.oidsRaw.set(oldOidsRaw);
 
   // baseSlots: new slots default to -1
   const oldBaseSlots = table.baseSlots;
@@ -149,12 +138,7 @@ export function selectionKey(packSlot: number, entryIndex: number): number {
   return packSlot * 0x1_0000_0000 + entryIndex;
 }
 
-/**
- * Copy the pack-position identity for a row.
- *
- * This helper keeps the per-row identity fields together so add/replace flows
- * cannot forget to carry the raw OID bytes along with the new pack position.
- */
+/** A replacement encoding must move the source offset with the index position. */
 export function setSelectionEntryIdentity(
   table: SelectionTable,
   sel: number,
@@ -165,13 +149,6 @@ export function setSelectionEntryIdentity(
   table.packSlots[sel] = packSlot;
   table.entryIndices[sel] = entryIndex;
   table.offsets[sel] = idx.offsets[entryIndex];
-
-  const nextOffset = getNextOffsetByIndex(idx, entryIndex);
-  if (nextOffset === undefined) {
-    throw new Error(`rewrite: missing next offset for pack#${packSlot} entry#${entryIndex}`);
-  }
-  table.nextOffsets[sel] = nextOffset;
-  table.oidsRaw.set(idx.rawNames.subarray(entryIndex * 20, entryIndex * 20 + 20), sel * 20);
   table.syntheticPayloads[sel] = undefined;
 }
 
@@ -179,15 +156,16 @@ export function setSelectionEntryIdentity(
 export function storeSelectionHeader(
   table: SelectionTable,
   sel: number,
+  idx: IdxView,
   header: PackHeaderEx
 ): boolean {
+  const nextOffset = getNextOffsetByIndex(idx, table.entryIndices[sel]);
+  if (nextOffset === undefined) return false;
+  const payloadLength = nextOffset - table.offsets[sel] - header.headerLen;
+  if (payloadLength < 0) return false;
+
   table.typeCodes[sel] = header.type;
   table.headerLens[sel] = header.headerLen;
-
-  const payloadLength = table.nextOffsets[sel] - table.offsets[sel] - header.headerLen;
-  if (payloadLength < 0) {
-    return false;
-  }
   table.payloadLens[sel] = payloadLength;
 
   const svStart = sel * 5;
@@ -267,8 +245,6 @@ export function copySelectionRow(
   table.packSlots[targetSel] = table.packSlots[sourceSel];
   table.entryIndices[targetSel] = table.entryIndices[sourceSel];
   table.offsets[targetSel] = table.offsets[sourceSel];
-  table.nextOffsets[targetSel] = table.nextOffsets[sourceSel];
-  table.oidsRaw.set(table.oidsRaw.subarray(sourceSel * 20, sourceSel * 20 + 20), targetSel * 20);
   table.typeCodes[targetSel] = table.typeCodes[sourceSel];
   table.headerLens[targetSel] = table.headerLens[sourceSel];
   table.payloadLens[targetSel] = table.payloadLens[sourceSel];
@@ -297,7 +273,7 @@ export type PackReadState = {
 };
 
 export function buildPackHeader(objectCount: number): Uint8Array {
-  const header = new Uint8Array(12);
+  const header = new Uint8Array(PACK_HEADER_BYTES);
   header.set(new TextEncoder().encode("PACK"), 0);
   const view = new DataView(header.buffer);
   view.setUint32(4, 2);

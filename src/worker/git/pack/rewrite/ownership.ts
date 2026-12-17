@@ -85,8 +85,9 @@ export async function claimCanonicalOwner(
   // The rewrite output still prefers a single live row per OID, but OFS-pinned
   // rows may need to reclaim ownership so pack-local base chains stay valid.
   // Resolve that ownership before wiring any new base edges.
-  const oidStart = sel * 20;
-  const ownerSel = owners.get(table.oidsRaw, oidStart);
+  const { rawNames } = snapshot.packs[table.packSlots[sel]].idx;
+  const oidStart = table.entryIndices[sel] * 20;
+  const ownerSel = owners.get(rawNames, oidStart);
   if (ownerSel >= 0) {
     const currentKey = selectionKey(table.packSlots[sel]!, table.entryIndices[sel]!);
     if (ownerSel === sel) {
@@ -98,7 +99,7 @@ export async function claimCanonicalOwner(
       // just the resulting OID. Let that exact row take ownership back so the
       // later topology sort still sees the original acyclic within-pack chain.
       stats.duplicateOfsOwnerTakeovers++;
-      owners.set(table.oidsRaw, sel, oidStart);
+      owners.set(rawNames, sel, oidStart);
       return {
         kind: "takeover",
         canonicalized: false,
@@ -140,11 +141,12 @@ export async function claimCanonicalOwner(
   if (!table.ofsPinned[sel] && (table.typeCodes[sel] === 6 || table.typeCodes[sel] === 7)) {
     // Delta rows get one extra chance to become the canonical owner by
     // locating a full-object duplicate anywhere in the snapshot.
-    const candidate = await tryCanonicalizeDeltaSelectionToFull(selection, sel);
+    const oid = rawNames.subarray(oidStart, oidStart + 20);
+    const candidate = await tryCanonicalizeDeltaSelectionToFull(selection, sel, oid);
     if (candidate.kind === "redirect") {
       // The best full-object duplicate is already selected elsewhere. Publish
       // that row as the owner immediately so later duplicates short-circuit.
-      owners.set(table.oidsRaw, candidate.targetSel, oidStart);
+      owners.set(rawNames, candidate.targetSel, oidStart);
       return {
         kind: "redirect",
         canonicalized: true,
@@ -157,7 +159,7 @@ export async function claimCanonicalOwner(
       // to the chosen full-object duplicate and keep this same `sel` alive.
       const altPack = snapshot.packs[candidate.packSlot]!;
       setSelectionEntryIdentity(table, sel, candidate.packSlot, candidate.entryIndex, altPack.idx);
-      if (!storeSelectionHeader(table, sel, candidate.header)) {
+      if (!storeSelectionHeader(table, sel, altPack.idx, candidate.header)) {
         log.warn("rewrite:invalid-payload-length", {
           packKey: altPack.packKey,
           offset: table.offsets[sel],
@@ -165,12 +167,12 @@ export async function claimCanonicalOwner(
         return { kind: "error" };
       }
       table.baseSlots[sel] = -1;
-      owners.set(table.oidsRaw, sel, oidStart);
+      owners.set(rawNames, sel, oidStart);
       return { kind: "swapped" };
     }
   }
 
-  owners.set(table.oidsRaw, sel, oidStart);
+  owners.set(rawNames, sel, oidStart);
   return { kind: "unchanged", canonicalized: false };
 }
 
@@ -193,7 +195,8 @@ function upgradeOwnerSelectionToFull(
 
 async function tryCanonicalizeDeltaSelectionToFull(
   selection: SelectionContext,
-  sel: number
+  sel: number,
+  oid: Uint8Array
 ): Promise<FullDuplicateCandidate> {
   const {
     table,
@@ -210,13 +213,12 @@ async function tryCanonicalizeDeltaSelectionToFull(
   const packSlot = table.packSlots[sel]!;
   const entryIndex = table.entryIndices[sel]!;
   const currentKey = selectionKey(packSlot, entryIndex);
-  const rawBytes = table.oidsRaw.subarray(sel * 20, sel * 20 + 20);
 
   // A full duplicate is an optimization. Only inspect indexes already in
   // the snapshot here. Compaction loads fallback indexes for required bases.
   for (let altSlot = 0; altSlot < snapshot.packs.length; altSlot++) {
     const altPack = snapshot.packs[altSlot];
-    const run = findOidRunInIdx(altPack.idx, rawBytes);
+    const run = findOidRunInIdx(altPack.idx, oid);
     if (!run) continue;
     for (let altIndex = run.startIndex; altIndex <= run.endIndex; altIndex++) {
       if (altSlot === packSlot && altIndex === entryIndex) continue;

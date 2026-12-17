@@ -1,9 +1,56 @@
-import type { OrderedPackSnapshot } from "@/worker/git/operations/fetch/types";
+import type {
+  OrderedPackSnapshot,
+  OrderedPackSnapshotEntry,
+} from "@/worker/git/operations/fetch/types";
+import type { IdxView } from "@/worker/git/object-store/types";
 import type { Logger } from "@/worker/common/logger";
 
 import { BinaryHeap } from "@/worker/common";
 import { ofsDeltaDistanceLength } from "../packMeta";
-import { compareSelectionSlots, type SelectionTable } from "./shared";
+import {
+  compareSelectionSlots,
+  PACK_HEADER_BYTES,
+  PACK_TRAILER_BYTES,
+  type SelectionTable,
+} from "./shared";
+
+// Retain just the framing information while a slow client drains the response.
+// In particular, none of the per-object index arrays are needed for this path.
+export type PassthroughPack = Pick<OrderedPackSnapshotEntry, "packKey" | "packBytes"> &
+  Pick<IdxView, "count" | "packChecksum">;
+
+/**
+ * Only call with the complete active catalog. Selection contains one row per
+ * distinct OID. Equality with the physical row count therefore rules out both
+ * omitted objects and duplicate encodings, including duplicates within a pack.
+ *
+ * Receive resolved every REF_DELTA against its pack or earlier published
+ * objects. Compaction preserves those objects and includes its own bases.
+ * With no duplicate choices, reusing the entire catalog preserves those
+ * dependencies. OFS distances are unchanged by moving a whole entry region.
+ */
+export function selectPassthroughPacks(
+  snapshot: OrderedPackSnapshot,
+  objectCount: number
+): PassthroughPack[] | undefined {
+  if (snapshot.remaining?.length || objectCount === 0 || objectCount > 0xffff_ffff)
+    return undefined;
+  const packs: PassthroughPack[] = [];
+  let rows = 0;
+  let outputEnd = PACK_HEADER_BYTES;
+  // The immutable catalog is newest first. Emit older packs first so a thin
+  // receive can refer to the same earlier bases it used during indexing.
+  for (let slot = snapshot.packs.length - 1; slot >= 0; slot--) {
+    const { packKey, packBytes, idx } = snapshot.packs[slot];
+    if (idx.count === 0) continue;
+    rows += idx.count;
+    const entryBytes = packBytes - PACK_HEADER_BYTES - PACK_TRAILER_BYTES;
+    outputEnd += entryBytes;
+    if (rows > objectCount || entryBytes <= 0 || outputEnd > 0xffff_ffff) return undefined;
+    packs.push({ packKey, packBytes, count: idx.count, packChecksum: idx.packChecksum });
+  }
+  return rows === objectCount ? packs : undefined;
+}
 
 export function canPassthroughSinglePack(
   snapshot: OrderedPackSnapshot,
@@ -77,7 +124,7 @@ export function buildOutputOrder(table: SelectionTable, log: Logger): boolean {
  * Even when a distance crosses a varint boundary, only later entries move.
  */
 export function computeOutputOffsets(table: SelectionTable, log: Logger): boolean {
-  let cursor = 12; // PACK header
+  let cursor = PACK_HEADER_BYTES;
   for (let i = 0; i < table.count; i++) {
     const sel = table.outputOrder[i];
     table.outputOffsets[sel] = cursor;

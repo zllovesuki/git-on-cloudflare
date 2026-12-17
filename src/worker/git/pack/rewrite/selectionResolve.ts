@@ -3,12 +3,13 @@ import type { PackedObjectResult } from "@/worker/git/object-store/types";
 import type { Logger } from "@/worker/common/logger";
 import type { PackHeaderEx } from "../packMeta";
 
-import { bytesToHex, deflate, hexToBytes } from "@/worker/common";
+import { deflate, hexToBytes } from "@/worker/common";
 import { encodeObjHeader, objTypeCode } from "@/worker/git/core/objects";
 import {
   collectPackedObjectCandidates,
   findOffsetIndex,
   findOidRunInIdx,
+  getOidHexAt,
 } from "@/worker/git/object-store";
 import { materializePackedObjectCandidate } from "@/worker/git/object-store/materialize";
 import { claimCanonicalOwner, clonePackHeader } from "./ownership";
@@ -102,7 +103,7 @@ export async function readHeaderAndResolveBase(
     log.warn("rewrite:header-read-failed", { packKey: pack.packKey, offset });
     return { ok: false };
   }
-  if (!storeSelectionHeader(table, sel, header)) {
+  if (!storeSelectionHeader(table, sel, pack.idx, header)) {
     log.warn("rewrite:invalid-payload-length", { packKey: pack.packKey, offset });
     return { ok: false };
   }
@@ -303,10 +304,6 @@ type MaterializeOidArgs = {
   visited: Set<string>;
 };
 
-function selectedOidHex(table: SelectionTable, sel: number): string {
-  return bytesToHex(table.oidsRaw.subarray(sel * 20, sel * 20 + 20));
-}
-
 function syntheticPayloadTotal(table: SelectionTable): number {
   let total = 0;
   for (let sel = 0; sel < table.syntheticPayloads.length; sel++) {
@@ -350,7 +347,8 @@ async function materializeOidFromSnapshot(
 }
 
 async function materializeSelectionAsFullObject(args: MaterializeSelectionArgs): Promise<boolean> {
-  const oid = selectedOidHex(args.table, args.sel);
+  const source = args.snapshot.packs[args.table.packSlots[args.sel]];
+  const oid = getOidHexAt(source.idx, args.table.entryIndices[args.sel]);
   const object = await materializeOidFromSnapshot({
     snapshot: args.snapshot,
     env: args.env,

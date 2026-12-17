@@ -7,12 +7,12 @@ import {
   canPassthroughSinglePack,
   computeOutputOffsets,
 } from "./rewrite/plan";
-import {
-  ensurePackReadState,
-  type PackReadState,
-  type RewriteFailure,
-  type RewriteFailureRecorder,
-  type RewriteOptions,
+import { selectPassthroughPacks } from "./rewrite/layout";
+import type {
+  PackReadState,
+  RewriteFailure,
+  RewriteFailureRecorder,
+  RewriteOptions,
 } from "./rewrite/shared";
 import { createPassthroughStream, createRewriteStream } from "./rewrite/stream";
 
@@ -31,7 +31,7 @@ export async function rewritePackResult(
   const warnedFlags = new Set<string>();
   const failure: RewriteFailureRecorder = options.failure ?? {};
   const rewriteOptions: RewriteOptions = { ...options, failure };
-  // A compaction may append fallback indexes to its working order. The
+  // A partial snapshot may append fallback indexes to its working order. The
   // caller's source snapshot stays immutable, including on failed rewrites.
   const snapshot = options.loadNextFallbackPack ? { packs: [...source.packs] } : source;
 
@@ -46,52 +46,31 @@ export async function rewritePackResult(
     return failed("aborted", true);
   }
 
-  async function passthrough(readerStates: Map<number, PackReadState>): Promise<PackRewriteResult> {
-    const readState = await ensurePackReadState(
-      env,
-      snapshot.packs[0]!,
-      0,
-      readerStates,
-      log,
-      warnedFlags,
-      rewriteOptions
-    );
-
-    log.info("rewrite:passthrough", {
-      packKey: snapshot.packs[0]?.packKey,
-      objects: snapshot.packs[0].idx.count,
-    });
+  // A source-only compaction or a sparse fetch can still need REF_DELTA
+  // bases outside the loaded prefix, even when every loaded row was selected.
+  const allowPassthrough = !options.loadNextFallbackPack && options.allowOfsDelta === true;
+  function passthrough(objectCount: number, wholePack?: Uint8Array): PackRewriteResult | undefined {
+    const packs = selectPassthroughPacks(snapshot, objectCount);
+    if (!packs) return undefined;
 
     return {
       status: "ok",
       stream: createPassthroughStream({
         env,
-        snapshotPack: snapshot.packs[0]!,
-        readState,
+        packs,
+        objectCount,
+        wholePack,
         log,
         warnedFlags,
         options: rewriteOptions,
-        onComplete: () => {
-          log.info("rewrite:stream-complete", {
-            passthrough: true,
-            wholePackLoads: countWholePackLoads(readerStates),
-            timeMs: Date.now() - startedAt,
-          });
-        },
+        startedAt,
       }),
     };
   }
 
-  // The planner emits one position per distinct OID. If a complete catalog
-  // has only this pack and every row was selected, it needs no rewrite table.
-  // A source-only compaction snapshot can still have external REF_DELTA bases.
-  const allowPassthrough = !options.loadNextFallbackPack && options.allowOfsDelta !== false;
-  if (
-    allowPassthrough &&
-    snapshot.packs.length === 1 &&
-    needed.count === snapshot.packs[0].idx.count
-  ) {
-    return passthrough(new Map());
+  if (allowPassthrough) {
+    const result = passthrough(needed.count);
+    if (result) return result;
   }
 
   const selection = await buildSelection(env, snapshot, needed, log, warnedFlags, rewriteOptions);
@@ -100,8 +79,10 @@ export async function rewritePackResult(
   }
   const { table, readerStates } = selection;
   // A partial selection can become complete when resolving delta bases.
+  // Reuse any whole pack already read for its headers.
   if (allowPassthrough && canPassthroughSinglePack(snapshot, table)) {
-    return passthrough(readerStates);
+    const result = passthrough(table.count, readerStates.get(0)?.wholePack);
+    if (result) return result;
   }
 
   if (!buildOutputOrder(table, log)) {

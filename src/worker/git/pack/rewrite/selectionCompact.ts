@@ -75,10 +75,8 @@ export function compactDeadSlots(
     if (safeDeadSlots.has(read)) continue;
     remap[read] = write;
     if (write !== read) {
-      // The live row's raw OID stays authoritative for owner lookups and
-      // follow-on duplicate redirects, so compact the full planner row with it.
-      // `baseSlots` is row state too: move it now, then remap the preserved
-      // old live indices to their new compacted indices below.
+      // The pack slot and entry index identify the live row's OID. Move its
+      // base slot with them, then remap that old index after all rows move.
       copySelectionRow(table, write, read);
     }
     write++;

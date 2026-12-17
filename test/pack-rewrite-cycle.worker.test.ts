@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { env } from "cloudflare:workers";
 import { concatChunks } from "@/worker/git";
-import { bytesToHex, createLogger } from "@/worker/common";
+import { createLogger } from "@/worker/common";
 import { computeOid } from "@/worker/git/core/objects";
-import { findFirstPackedObjectCandidate } from "@/worker/git/object-store";
+import { findFirstPackedObjectCandidate, getOidHexAt } from "@/worker/git/object-store";
 import type { OrderedPackSnapshot, SelectedPackEntries } from "@/worker/git/operations/fetch/types";
 import { rewritePackResult } from "@/worker/git/pack/rewrite";
-import { buildOutputOrder, buildSelection } from "@/worker/git/pack/rewrite/plan";
+import {
+  buildOutputOrder,
+  buildSelection,
+  type BuildSelectionResult,
+} from "@/worker/git/pack/rewrite/plan";
 import {
   ensurePackReadState,
   WHOLE_PACK_MAX_BYTES,
@@ -44,6 +48,11 @@ function selectFixture(snapshot: OrderedPackSnapshot, oids: string[]) {
     new Set(),
     rewriteOptions
   );
+}
+
+function selectedOid({ table, readerStates }: BuildSelectionResult, sel: number): string {
+  const { pack } = readerStates.get(table.packSlots[sel])!;
+  return getOidHexAt(pack.idx, table.entryIndices[sel]);
 }
 
 function encodeDeltaVarint(value: number): Uint8Array {
@@ -239,7 +248,7 @@ describe("pack rewrite cycles", () => {
     let bSel = -1;
     let seedSel = -1;
     for (let sel = 0; sel < table.count; sel++) {
-      const oid = bytesToHex(table.oidsRaw.subarray(sel * 20, sel * 20 + 20));
+      const oid = selectedOid(selection!, sel);
       if (oid === aOid) {
         aSel = sel;
         aCount++;
@@ -275,8 +284,7 @@ describe("pack rewrite cycles", () => {
 
     const oidSet = new Set<string>();
     for (let i = 0; i < verify.idxView.count; i++) {
-      const oidBytes = verify.idxView.rawNames.subarray(i * 20, (i + 1) * 20);
-      oidSet.add(bytesToHex(oidBytes));
+      oidSet.add(getOidHexAt(verify.idxView, i));
     }
     expect(oidSet.size).toBe(verify.idxView.count);
   });
@@ -407,8 +415,7 @@ describe("pack rewrite cycles", () => {
 
     const oidSet = new Set<string>();
     for (let i = 0; i < verify.idxView.count; i++) {
-      const oidBytes = verify.idxView.rawNames.subarray(i * 20, (i + 1) * 20);
-      oidSet.add(bytesToHex(oidBytes));
+      oidSet.add(getOidHexAt(verify.idxView, i));
     }
     expect(oidSet.has(aOid)).toBe(true);
     expect(oidSet.has(bOid)).toBe(true);
@@ -582,7 +589,7 @@ describe("pack rewrite cycles", () => {
     let olderYSel = -1;
     let olderSeedSel = -1;
     for (let sel = 0; sel < table.count; sel++) {
-      const oid = bytesToHex(table.oidsRaw.subarray(sel * 20, sel * 20 + 20));
+      const oid = selectedOid(selection!, sel);
       if (table.packSlots[sel] === 1 && oid === xOid) olderXSel = sel;
       if (table.packSlots[sel] === 1 && oid === seedOid) olderSeedSel = sel;
       if (oid === yOid) olderYSel = sel;
@@ -656,7 +663,7 @@ describe("pack rewrite cycles", () => {
     let baseCount = 0;
     let childSel = -1;
     for (let sel = 0; sel < table.count; sel++) {
-      const oid = bytesToHex(table.oidsRaw.subarray(sel * 20, sel * 20 + 20));
+      const oid = selectedOid(selection!, sel);
       if (oid === baseOid) {
         baseSel = sel;
         baseCount++;
@@ -726,7 +733,7 @@ describe("pack rewrite cycles", () => {
     let xCount = 0;
     let childSel = -1;
     for (let sel = 0; sel < table.count; sel++) {
-      const oid = bytesToHex(table.oidsRaw.subarray(sel * 20, sel * 20 + 20));
+      const oid = selectedOid(selection!, sel);
       if (oid === xOid) {
         xSel = sel;
         xCount++;
@@ -801,7 +808,7 @@ describe("pack rewrite cycles", () => {
 
     let childSel = -1;
     for (let sel = 0; sel < table.count; sel++) {
-      const oid = bytesToHex(table.oidsRaw.subarray(sel * 20, sel * 20 + 20));
+      const oid = selectedOid(selection!, sel);
       if (oid === childOid) childSel = sel;
     }
 
@@ -871,7 +878,7 @@ describe("pack rewrite cycles", () => {
 
     let childSel = -1;
     for (let sel = 0; sel < table.count; sel++) {
-      const oid = bytesToHex(table.oidsRaw.subarray(sel * 20, sel * 20 + 20));
+      const oid = selectedOid(selection!, sel);
       if (oid === childOid) childSel = sel;
     }
 
@@ -934,8 +941,7 @@ describe("pack rewrite cycles", () => {
 
     const oidSet = new Set<string>();
     for (let i = 0; i < verify.idxView.count; i++) {
-      const oidBytes = verify.idxView.rawNames.subarray(i * 20, (i + 1) * 20);
-      oidSet.add(bytesToHex(oidBytes));
+      oidSet.add(getOidHexAt(verify.idxView, i));
     }
     expect(oidSet.size).toBe(verify.idxView.count);
   });
