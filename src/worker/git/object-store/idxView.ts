@@ -1,9 +1,10 @@
-import type { CacheContext } from "@/worker/cache";
+import type { MemoContext } from "@/worker/cache";
 import type { IdxView } from "./types";
 
 import { bytesToHex, createLogger, hexToBytes } from "@/worker/common";
 import { packIndexKey } from "@/worker/keys";
 import { countSubrequest, getLimiter } from "@/worker/git/operations/limits";
+import { logOnce } from "./support";
 
 const IDX_VIEW_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const IDX_TRAILER_BYTES = 40;
@@ -61,18 +62,6 @@ function touchIdxViewCache(packKey: string, packSize: number, value: IdxView) {
     idxViewCache.delete(firstKey);
     idxViewCacheBytes -= first?.bytes ?? 0;
   }
-}
-
-function logOnce(cacheCtx: CacheContext | undefined, flag: string, fn: () => void) {
-  if (!cacheCtx) {
-    fn();
-    return;
-  }
-  cacheCtx.memo = cacheCtx.memo || {};
-  cacheCtx.memo.flags = cacheCtx.memo.flags || new Set<string>();
-  if (cacheCtx.memo.flags.has(flag)) return;
-  fn();
-  cacheCtx.memo.flags.add(flag);
 }
 
 export function getOidHexAt(view: IdxView, index: number): string {
@@ -241,7 +230,7 @@ export function parseIdxView(
 export async function loadIdxView(
   env: Env,
   packKey: string,
-  cacheCtx?: CacheContext,
+  cacheCtx?: MemoContext,
   packSizeHint?: number
 ): Promise<IdxView | undefined> {
   if (cacheCtx && !cacheCtx.memo) {

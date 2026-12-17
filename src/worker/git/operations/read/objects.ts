@@ -1,22 +1,20 @@
-import type { CacheContext } from "@/worker/cache";
+import type { CacheContext, CachedObject, ObjectRead } from "@/worker/cache";
 import type { TreeEntry } from "./types";
 
-import { buildObjectCacheKey, cacheOrLoadObject } from "@/worker/cache";
-import { createBlobFromBytes, createLogger } from "@/worker/common";
-import { readObject } from "@/worker/git/object-store";
+import {
+  buildObjectCacheKey,
+  cacheMatchObject,
+  cacheOrLoadObject,
+  isRequestPrivate,
+} from "@/worker/cache";
+import { bytesToHex, createLogger } from "@/worker/common";
+import { readObjectBounded, readPackedBlobBody } from "@/worker/git/object-store";
+import { ensureMemo } from "@/worker/git/object-store/support";
 
-type LooseObjectRead = {
-  type: string;
-  payload: Uint8Array;
-};
+export const MAX_PREVIEW_BYTES = 5 * 1024 * 1024;
 
-function ensureMemo(cacheCtx: CacheContext | undefined, repoId: string) {
-  if (!cacheCtx) return;
-  if (!cacheCtx.memo || (cacheCtx.memo.repoId && cacheCtx.memo.repoId !== repoId)) {
-    cacheCtx.memo = { repoId };
-    return;
-  }
-  if (!cacheCtx.memo.repoId) cacheCtx.memo.repoId = repoId;
+function canCacheObject(cacheCtx: CacheContext): boolean {
+  return !isRequestPrivate(cacheCtx) && !cacheCtx.memo?.flags?.has("no-cache-write");
 }
 
 export function parseTree(buf: Uint8Array): TreeEntry[] {
@@ -30,10 +28,10 @@ export function parseTree(buf: Uint8Array): TreeEntry[] {
     const mode = td.decode(buf.subarray(i, sp));
     let nul = sp + 1;
     while (nul < buf.length && buf[nul] !== 0x00) nul++;
-    if (nul + 20 > buf.length) break;
+    if (nul + 21 > buf.length) break;
     const name = td.decode(buf.subarray(sp + 1, nul));
     const oidBytes = buf.subarray(nul + 1, nul + 21);
-    const oid = [...oidBytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const oid = bytesToHex(oidBytes);
     out.push({ mode, name, oid });
     i = nul + 21;
   }
@@ -44,34 +42,51 @@ export function parseTree(buf: Uint8Array): TreeEntry[] {
  * Pack-first object reader. Reads git objects from the active pack catalog
  * via the worker-local object store.
  */
-export async function readLooseObjectRaw(
+export function readObjectRaw(
   env: Env,
   repoId: string,
   oid: string,
   cacheCtx?: CacheContext
-): Promise<{ type: string; payload: Uint8Array } | undefined> {
+): Promise<CachedObject | undefined>;
+export function readObjectRaw(
+  env: Env,
+  repoId: string,
+  oid: string,
+  cacheCtx: CacheContext | undefined,
+  maxBlobBytes: number
+): Promise<ObjectRead | undefined>;
+export async function readObjectRaw(
+  env: Env,
+  repoId: string,
+  oid: string,
+  cacheCtx?: CacheContext,
+  maxBlobBytes?: number
+): Promise<ObjectRead | undefined> {
   const oidLc = oid.toLowerCase();
   ensureMemo(cacheCtx, repoId);
 
   if (cacheCtx?.memo?.objects?.has(oidLc)) {
-    return cacheCtx.memo.objects.get(oidLc);
+    const cached = cacheCtx.memo.objects.get(oidLc);
+    if (
+      cached?.type === "blob" &&
+      maxBlobBytes !== undefined &&
+      cached.payload.byteLength > maxBlobBytes
+    ) {
+      return { type: "blob", size: cached.payload.byteLength, tooLarge: true };
+    }
+    return cached;
   }
 
   const logger = createLogger(env.LOG_LEVEL, {
     service: "readObjectRaw",
     repoId,
   });
-  // Visibility-aware cache bypass. Private route handlers set both
-  // `no-cache-read` and `no-cache-write` on `cacheCtx.memo.flags` so this
-  // path (and the JSON cache helpers at the route layer) skip the shared
-  // Workers Cache entirely. Either flag forces the bypass branch; there is
-  // no asymmetric "read but don't write" use case in our policy.
-  const bypassCacheRead = cacheCtx?.memo?.flags?.has("no-cache-read") === true;
-  const bypassCacheWrite = cacheCtx?.memo?.flags?.has("no-cache-write") === true;
-  const bypassCache = bypassCacheRead || bypassCacheWrite;
-
-  const loadFromPacks = async (): Promise<LooseObjectRead | undefined> => {
-    const packed = await readObject(env, repoId, oidLc, cacheCtx);
+  const loadFromPacks = async (): Promise<ObjectRead | undefined> => {
+    const packed = await readObjectBounded(env, repoId, oidLc, cacheCtx, maxBlobBytes);
+    if (packed && "tooLarge" in packed) {
+      logger.debug("object-read:preview-skipped", { oid: oidLc, size: packed.size, maxBlobBytes });
+      return packed;
+    }
     if (packed) {
       logger.debug("object-read", {
         source: "pack-catalog",
@@ -84,23 +99,21 @@ export async function readLooseObjectRaw(
     return undefined;
   };
 
-  const storeMemoized = (value: LooseObjectRead | undefined) => {
-    if (!cacheCtx?.memo) return;
-    cacheCtx.memo.objects = cacheCtx.memo.objects || new Map();
-    cacheCtx.memo.objects.set(oidLc, value);
-  };
-
-  if (cacheCtx) {
-    const cacheKey = buildObjectCacheKey(cacheCtx.req, repoId, oidLc);
-    const loaded = bypassCache
-      ? await loadFromPacks()
-      : await cacheOrLoadObject(cacheKey, loadFromPacks, cacheCtx.ctx);
-
-    storeMemoized(loaded);
-    return loaded;
+  const loaded =
+    cacheCtx && canCacheObject(cacheCtx)
+      ? await cacheOrLoadObject(
+          buildObjectCacheKey(cacheCtx.req, repoId, oidLc),
+          loadFromPacks,
+          cacheCtx.ctx,
+          maxBlobBytes
+        )
+      : await loadFromPacks();
+  // A size refusal belongs only to this caller. It must not turn a later
+  // read with a larger limit into a missing object.
+  if (cacheCtx?.memo && (!loaded || !("tooLarge" in loaded))) {
+    cacheCtx.memo.objects ??= new Map();
+    cacheCtx.memo.objects.set(oidLc, loaded);
   }
-
-  const loaded = await loadFromPacks();
   return loaded;
 }
 
@@ -108,10 +121,17 @@ export async function readBlob(
   env: Env,
   repoId: string,
   oid: string,
-  cacheCtx?: CacheContext
-): Promise<{ content: Uint8Array | null; type: string | null }> {
-  const obj = await readLooseObjectRaw(env, repoId, oid, cacheCtx);
+  cacheCtx?: CacheContext,
+  maxBlobBytes = MAX_PREVIEW_BYTES
+): Promise<{
+  content: Uint8Array | null;
+  type: CachedObject["type"] | null;
+  tooLarge?: boolean;
+  size?: number;
+}> {
+  const obj = await readObjectRaw(env, repoId, oid, cacheCtx, maxBlobBytes);
   if (!obj) return { content: null, type: null };
+  if ("tooLarge" in obj) return { ...obj, content: null };
   return { content: obj.payload, type: obj.type };
 }
 
@@ -121,9 +141,19 @@ export async function readBlobStream(
   oid: string,
   cacheCtx?: CacheContext
 ): Promise<Response | null> {
-  const obj = await readLooseObjectRaw(env, repoId, oid, cacheCtx);
-  if (!obj || obj.type !== "blob") return null;
-  return new Response(createBlobFromBytes(obj.payload).stream(), {
+  const cached =
+    cacheCtx && canCacheObject(cacheCtx)
+      ? await cacheMatchObject(buildObjectCacheKey(cacheCtx.req, repoId, oid))
+      : null;
+  if (cached && cached.headers.get("X-Git-Type") !== "blob") {
+    await cached.body?.cancel();
+    return null;
+  }
+  // Only buffered previews populate the object cache. Forking a large download
+  // into a background cache write can buffer the entire response for a slow peer.
+  const body = cached?.body ?? (await readPackedBlobBody(env, repoId, oid, cacheCtx));
+  if (body === null) return null;
+  return new Response(body, {
     headers: {
       "Content-Type": "application/octet-stream",
       "Cache-Control": "public, max-age=31536000, immutable",

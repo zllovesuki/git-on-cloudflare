@@ -1,20 +1,26 @@
-import type { CacheContext } from "@/worker/cache";
-import type { Logger } from "@/worker/common/logger";
-import type { PackedObjectResult } from "./types";
-
-import { createBlobFromBytes } from "@/worker/common";
 import { parseCommitRefs, parseTagTarget, parseTreeChildOids } from "@/worker/git/core";
+import type { CacheContext, MemoContext } from "@/worker/cache";
+import type { Logger } from "@/worker/common/logger";
+import type { BoundedPackedObjectReadResult, PackedObjectReadResult } from "./types";
+
+import { asBodyInit } from "@/worker/common";
 import {
   MAX_SIMULTANEOUS_CONNECTIONS,
   countSubrequest,
   getLimiter,
 } from "@/worker/git/operations/limits";
-import { findObject } from "./lookup";
-import { materializePackedObjectCandidate } from "./materialize";
-import { ensureMemo, getPackedObjectStoreLogger, logOnce, type ResolvedLocation } from "./support";
+import { findObject, findObjectCandidates } from "./lookup";
+import {
+  makeVisitKey,
+  materializePackedObjectCandidate,
+  PackedObjectCycleError,
+  type PackedBlobReadResult,
+  type PackedMaterializerOptions,
+} from "./materialize";
+import { ensureMemo, getPackedObjectStoreLogger, logOnce } from "./support";
 
 function countPackedSubrequest(
-  cacheCtx: CacheContext | undefined,
+  cacheCtx: MemoContext | undefined,
   log: Logger,
   details: { op: string; oid?: string; packKey?: string },
   flag: string,
@@ -26,90 +32,150 @@ function countPackedSubrequest(
   });
 }
 
-async function readObjectFromLocation(
-  env: Env,
-  repoId: string,
-  location: ResolvedLocation,
-  cacheCtx: CacheContext | undefined,
-  visited: Set<string>
-): Promise<PackedObjectResult | undefined> {
+function createObjectReader(env: Env, repoId: string, cacheCtx: MemoContext, visited: Set<string>) {
+  ensureMemo(cacheCtx, repoId);
   const limiter = getLimiter(cacheCtx);
   const log = getPackedObjectStoreLogger(env, repoId);
+  const memo = cacheCtx.memo;
 
-  // Object-store reads intentionally keep first-hit REF_DELTA semantics. The
-  // indexer backfill path is the only caller that tries alternate duplicates.
-  return await materializePackedObjectCandidate({
-    env,
-    candidate: location,
-    limiter,
-    countSubrequest: (n?: number) => {
-      countPackedSubrequest(
-        cacheCtx,
+  // A delta has just one base. Once a branch fails, trying that exact entry
+  // again through another duplicate would replay the same chain. Keep these
+  // failures local to the walk, never in the request's OID memo.
+  let failed: Set<string> | undefined;
+
+  function read(oid: string, limit: number | undefined): Promise<BoundedPackedObjectReadResult>;
+  function read(oid: string, mode: "stream"): Promise<PackedBlobReadResult>;
+  async function read(
+    oid: string,
+    mode: number | "stream" | undefined
+  ): Promise<BoundedPackedObjectReadResult | PackedBlobReadResult> {
+    const cached = memo?.packedObjects?.get(oid);
+    if (cached?.type === "blob" && typeof mode === "number" && cached.payload.byteLength > mode) {
+      return { type: "blob", tooLarge: true, size: cached.payload.byteLength };
+    }
+    if (cached) return cached;
+
+    let cycle: PackedObjectCycleError | undefined;
+    for await (const candidate of findObjectCandidates(env, repoId, oid, cacheCtx)) {
+      if (failed?.has(makeVisitKey(candidate))) continue;
+      const packKey = candidate.source.packKey;
+      const options: PackedMaterializerOptions = {
+        env,
+        candidate,
+        limiter,
+        countSubrequest: (n) =>
+          countPackedSubrequest(
+            cacheCtx,
+            log,
+            { op: "r2:get-pack-entry", oid, packKey },
+            "packed-read-entry-soft-budget-warned",
+            n
+          ),
         log,
-        {
-          op: "r2:get-pack-entry",
-          oid: location.oid,
-          packKey: location.source.packKey,
-        },
-        "packed-read-entry-soft-budget-warned",
-        n
-      );
-    },
-    log,
-    cyclePolicy: "throw",
-    resolveRefBase: async (baseOid, nextVisited) => {
-      return await readObject(env, repoId, baseOid, cacheCtx, nextVisited);
-    },
-    visited,
-  });
+        cyclePolicy: "throw",
+        // Never join another root's in-flight promise from inside a chain.
+        resolveRefBase: (baseOid, _visited, limit) => read(baseOid, limit),
+        visited,
+      };
+
+      try {
+        const result =
+          mode === "stream"
+            ? await materializePackedObjectCandidate(options, "stream")
+            : await materializePackedObjectCandidate(options, mode);
+        if (result === null) return null;
+        if (result) {
+          // Streams have one consumer, and an oversized preview is specific
+          // to the caller's limit. Only complete payloads are reusable.
+          if (result instanceof ReadableStream || "tooLarge" in result) return result;
+          if (memo && mode !== "stream") {
+            memo.packedObjects ??= new Map();
+            memo.packedObjects.set(oid, result);
+          }
+          logOnce(cacheCtx, "packed-object-read-logged", () => {
+            log.debug("object-read", { source: "pack-catalog", packKey, type: result.type });
+          });
+          return result;
+        }
+      } catch (error) {
+        // A cycle disqualifies a physical copy, not the OID. Storage errors
+        // and malformed delta programs must still surface immediately.
+        if (!(error instanceof PackedObjectCycleError)) throw error;
+        cycle = error;
+      }
+      failed ??= new Set();
+      failed.add(makeVisitKey(candidate));
+      log.debug("packed-object:candidate-unusable", {
+        oid,
+        packKey,
+        objectIndex: candidate.objectIndex,
+      });
+    }
+    if (cycle) throw cycle;
+    return undefined;
+  }
+
+  return read;
 }
 
-export async function readObject(
+export function readObject(
   env: Env,
   repoId: string,
   oid: string,
-  cacheCtx?: CacheContext,
+  cacheCtx?: MemoContext,
   visited?: Set<string>
-): Promise<PackedObjectResult | undefined> {
+): Promise<PackedObjectReadResult> {
+  return readObjectBounded(env, repoId, oid, cacheCtx, undefined, visited);
+}
+
+export function readObjectBounded(
+  env: Env,
+  repoId: string,
+  oid: string,
+  cacheCtx: MemoContext | undefined,
+  maxBlobBytes: undefined,
+  visited?: Set<string>
+): Promise<PackedObjectReadResult>;
+export function readObjectBounded(
+  env: Env,
+  repoId: string,
+  oid: string,
+  cacheCtx: MemoContext | undefined,
+  maxBlobBytes: number | undefined,
+  visited?: Set<string>
+): Promise<BoundedPackedObjectReadResult>;
+export async function readObjectBounded(
+  env: Env,
+  repoId: string,
+  oid: string,
+  cacheCtx: MemoContext | undefined,
+  maxBlobBytes: number | undefined,
+  visited?: Set<string>
+): Promise<BoundedPackedObjectReadResult> {
   const oidLc = oid.toLowerCase();
   ensureMemo(cacheCtx, repoId);
-  const log = getPackedObjectStoreLogger(env, repoId);
+  const memo = cacheCtx?.memo;
 
-  const cached = cacheCtx?.memo?.packedObjects?.get(oidLc);
-  if (cached !== undefined) return cached || undefined;
-
-  const inflight = cacheCtx?.memo?.packedObjectPromises?.get(oidLc);
-  if (inflight) return await inflight;
-
-  const promise = (async () => {
-    const location = await findObject(env, repoId, oidLc, cacheCtx);
-    if (!location) return undefined;
-    return await readObjectFromLocation(env, repoId, location, cacheCtx, visited || new Set());
-  })();
-
-  if (cacheCtx?.memo) {
-    cacheCtx.memo.packedObjectPromises = cacheCtx.memo.packedObjectPromises || new Map();
-    cacheCtx.memo.packedObjectPromises.set(oidLc, promise);
+  // Only independent roots can share in-flight reads. A REF_DELTA could
+  // otherwise await itself, or two concurrent roots could await each other
+  // before the materializer checks the repeated pack position.
+  const root = !visited?.size;
+  const key = maxBlobBytes === undefined ? oidLc : `${oidLc}:${maxBlobBytes}`;
+  if (root) {
+    const inflight = memo?.packedObjectPromises?.get(key);
+    if (inflight) return inflight;
   }
 
+  const read = createObjectReader(env, repoId, cacheCtx ?? {}, visited ?? new Set());
+  const promise = read(oidLc, maxBlobBytes);
+  if (!root || !memo) return promise;
+  memo.packedObjectPromises ??= new Map();
+  memo.packedObjectPromises.set(key, promise);
+
   try {
-    const result = await promise;
-    if (cacheCtx?.memo) {
-      cacheCtx.memo.packedObjects = cacheCtx.memo.packedObjects || new Map();
-      cacheCtx.memo.packedObjects.set(oidLc, result || null);
-    }
-    if (result) {
-      logOnce(cacheCtx, "packed-object-read-logged", () => {
-        log.debug("object-read", {
-          source: "pack-catalog",
-          packKey: result.packKey,
-          type: result.type,
-        });
-      });
-    }
-    return result;
+    return await promise;
   } finally {
-    cacheCtx?.memo?.packedObjectPromises?.delete(oidLc);
+    memo.packedObjectPromises.delete(key);
   }
 }
 
@@ -117,7 +183,7 @@ export async function hasObjectsBatch(
   env: Env,
   repoId: string,
   oids: string[],
-  cacheCtx?: CacheContext
+  cacheCtx?: MemoContext
 ): Promise<boolean[]> {
   const results: boolean[] = [];
   for (let i = 0; i < oids.length; i += MAX_SIMULTANEOUS_CONNECTIONS) {
@@ -133,6 +199,19 @@ export async function hasObjectsBatch(
   return results;
 }
 
+export async function readPackedBlobBody(
+  env: Env,
+  repoId: string,
+  oid: string,
+  cacheCtx?: MemoContext
+): Promise<BodyInit | null> {
+  const read = createObjectReader(env, repoId, cacheCtx ?? {}, new Set());
+  const result = await read(oid.toLowerCase(), "stream");
+  if (result instanceof ReadableStream) return result;
+  return result?.type === "blob" ? asBodyInit(result.payload) : null;
+}
+
+export { findObject } from "./lookup";
 export async function readObjectRefsBatch(
   env: Env,
   repoId: string,
@@ -174,23 +253,3 @@ export async function readObjectRefsBatch(
   }
   return out;
 }
-
-export async function readBlobStream(
-  env: Env,
-  repoId: string,
-  oid: string,
-  cacheCtx?: CacheContext
-): Promise<Response | null> {
-  const obj = await readObject(env, repoId, oid, cacheCtx);
-  if (!obj || obj.type !== "blob") return null;
-  return new Response(createBlobFromBytes(obj.payload).stream(), {
-    headers: {
-      "Content-Type": "application/octet-stream",
-      "Cache-Control": "public, max-age=31536000, immutable",
-      ETag: `"${obj.oid}"`,
-    },
-  });
-}
-
-export { findObject } from "./lookup";
-export { logPackedObjectMismatch } from "./support";

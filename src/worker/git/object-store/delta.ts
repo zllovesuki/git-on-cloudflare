@@ -1,24 +1,39 @@
-export function applyGitDelta(base: Uint8Array, delta: Uint8Array): Uint8Array {
+/** The pack header sizes the delta program. Its first two varints size the objects. */
+export function readDeltaHeader(delta: Uint8Array) {
   let pos = 0;
 
-  const readVarint = () => {
-    let out = 0;
-    let shift = 0;
-    while (true) {
-      if (pos >= delta.length) throw new Error("delta:truncated-varint");
+  const readSize = (fieldName: string) => {
+    let value = 0;
+    let factor = 1;
+    while (pos < delta.length) {
       const byte = delta[pos++];
-      out |= (byte & 0x7f) << shift;
-      if (!(byte & 0x80)) return out;
-      shift += 7;
+      value += (byte & 0x7f) * factor;
+      // The scanner records sizes in Uint32Array. Bitwise shifts here would
+      // turn a large declared result into a negative or wrapped allocation.
+      if (value > 0xffffffff) {
+        throw new Error(`delta: ${fieldName} exceeds supported 32-bit size range`);
+      }
+      if (!(byte & 0x80)) return value;
+      if (factor > Number.MAX_SAFE_INTEGER / 128) {
+        throw new Error(`delta: ${fieldName} is too large to decode safely`);
+      }
+      factor *= 128;
     }
+    throw new Error("delta:truncated-varint");
   };
 
-  const baseSize = readVarint();
-  const resultSize = readVarint();
+  const baseSize = readSize("base-size");
+  const resultSize = readSize("result-size");
+  return { baseSize, resultSize, headerLen: pos };
+}
+
+export function applyGitDelta(base: Uint8Array, delta: Uint8Array): Uint8Array {
+  const { baseSize, resultSize, headerLen } = readDeltaHeader(delta);
   if (baseSize !== base.length) throw new Error("delta:base-size-mismatch");
 
   const out = new Uint8Array(resultSize);
   let outPos = 0;
+  let pos = headerLen;
 
   while (pos < delta.length) {
     const opcode = delta[pos++];

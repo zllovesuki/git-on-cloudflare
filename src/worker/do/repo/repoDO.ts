@@ -1,4 +1,10 @@
-import { compactionDeleteKey, type Head } from "./repoState";
+import {
+  asTypedStorage,
+  compactionDeleteKey,
+  objKey,
+  type Head,
+  type RepoStateSchema,
+} from "./repoState";
 import type { RepoActivity } from "@/worker/common";
 import type { PackCatalogRow } from "./db/schema";
 import type { ReceiveCommand } from "@/worker/git/operations/validation";
@@ -36,14 +42,12 @@ import { handleIdleAndMaintenance } from "./maintenance";
 import { retryPendingCompactionDeletes } from "./catalog/compaction/cleanup";
 import {
   debugState,
-  debugCheckCommit,
-  debugCheckOid,
-  type DebugCommitCheck,
-  type DebugOidCheck,
+  type DebugObjectKind,
+  type DebugObjectSnapshot,
   type DebugStateSnapshot,
 } from "./debug";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
-import { getDb } from "./db";
+import { getDb, listPackCatalog } from "./db";
 import migrations from "../../../../drizzle/repo-do/migrations.js";
 import {
   ensureAccessAndAlarm,
@@ -290,14 +294,31 @@ export class RepoDurableObject extends DurableObject {
     return await debugState(this.ctx, this.env);
   }
 
-  public async debugCheckCommit(commit: string): Promise<DebugCommitCheck> {
+  // Diagnostics report membership in all catalog rows. The Worker uses
+  // only the active rows to resolve objects and performs every R2 read.
+  public async debugObjectSnapshot(
+    oid: string,
+    kind: DebugObjectKind
+  ): Promise<DebugObjectSnapshot> {
     await this.ensureAccessAndAlarm();
-    return await debugCheckCommit(this.ctx, this.env, commit);
+    const catalog = await listPackCatalog(getDb(this.ctx.storage));
+    const store = asTypedStorage<RepoStateSchema>(this.ctx.storage);
+    const loose = await store.get(objKey(oid));
+    this.logger.debug("debug:object-snapshot", {
+      oid,
+      kind,
+      packs: catalog.length,
+      hasLoose: !!loose,
+    });
+    return { catalog, hasLoose: !!loose, looseData: kind === "commit" ? loose : undefined };
   }
 
-  public async debugCheckOid(oid: string): Promise<DebugOidCheck> {
+  // The Worker learns the tree OID only after decoding the commit.
+  public async debugHasLooseObject(oid: string): Promise<boolean> {
     await this.ensureAccessAndAlarm();
-    return await debugCheckOid(this.ctx, this.env, oid);
+    const hasLoose = !!(await this.ctx.storage.get(objKey(oid)));
+    this.logger.debug("debug:loose-presence", { oid, hasLoose });
+    return hasLoose;
   }
 
   private prefix() {

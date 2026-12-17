@@ -1,4 +1,4 @@
-import type { CacheContext } from "@/worker/cache";
+import type { MemoContext } from "@/worker/cache";
 import type { PackCatalogRow } from "./types";
 
 import { createLogger, getRepoStub } from "@/worker/common";
@@ -8,7 +8,7 @@ import { ensureMemo, logOnce } from "./support";
 export async function loadActivePackCatalog(
   env: Env,
   repoId: string,
-  cacheCtx?: CacheContext
+  cacheCtx?: MemoContext
 ): Promise<PackCatalogRow[]> {
   ensureMemo(cacheCtx, repoId);
   const log = createLogger(env.LOG_LEVEL, { service: "PackedObjectStore", repoId });

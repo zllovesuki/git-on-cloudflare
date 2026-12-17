@@ -6,8 +6,8 @@ import {
   callStubWithRetry,
   readRepoCatalogState,
   runDOWithRetry,
-  seedLegacyPackedRepo,
   seedPackedRepo,
+  seedPackedRepoState,
   uniqueRepoId,
 } from "./util/test-helpers";
 import { encodeGitObject } from "@/worker/git/core";
@@ -57,7 +57,7 @@ describe("packed object store catalog", () => {
     const id = env.REPO_DO.idFromName(repoId);
     const getStub = () => env.REPO_DO.get(id);
 
-    const { packKeys, getStub: seededStub } = await seedLegacyPackedRepo({
+    const { packKeys, getStub: seededStub } = await seedPackedRepoState({
       env,
       repoId,
       getStub,

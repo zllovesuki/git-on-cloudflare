@@ -16,6 +16,15 @@ export type PackedObjectResult = PackedObjectLocation & {
 
 export type PackedObjectReadResult = PackedObjectResult | undefined;
 
+/** A preview can report the size of a blob without allocating its contents. */
+export type TooLargeBlob = {
+  type: "blob";
+  tooLarge: true;
+  size: number;
+};
+
+export type BoundedPackedObjectReadResult = PackedObjectReadResult | TooLargeBlob;
+
 export type IdxView = {
   packKey: string;
   count: number;

@@ -1,23 +1,16 @@
 import type { CacheContext } from "@/worker/cache";
 import type { CommitInfo, MergeSideOptions } from "./types";
-import { parseCommitText } from "@/worker/git/core/commitParse";
-import { readLooseObjectRaw } from "./objects";
+import { parseCommitText, parseTagTarget } from "@/worker/git/core";
+import { findObject } from "@/worker/git/object-store";
+import {
+  getPackRefObjectType,
+  getPackRefRawRefAt,
+  loadPackRefView,
+} from "@/worker/git/pack/refIndex";
+import { readObjectRaw } from "./objects";
 import { resolveRef } from "./refs";
-import { MAX_SIMULTANEOUS_CONNECTIONS } from "../limits";
-import { createLogger, BinaryHeap } from "@/worker/common";
-
-export async function readCommit(
-  env: Env,
-  repoId: string,
-  oid: string,
-  cacheCtx?: CacheContext
-): Promise<{ tree: string; parents: string[]; message: string }> {
-  const obj = await readLooseObjectRaw(env, repoId, oid, cacheCtx);
-  if (!obj || obj.type !== "commit") throw new Error("Not a commit");
-  const text = new TextDecoder().decode(obj.payload);
-  const parsed = parseCommitText(text);
-  return { tree: parsed.tree, parents: parsed.parents, message: parsed.message };
-}
+import { bytesToHex, createLogger, BinaryHeap } from "@/worker/common";
+import { HttpError } from "@/shared/web";
 
 export async function readCommitInfo(
   env: Env,
@@ -25,12 +18,11 @@ export async function readCommitInfo(
   oid: string,
   cacheCtx?: CacheContext
 ): Promise<CommitInfo> {
-  const obj = await readLooseObjectRaw(env, repoId, oid, cacheCtx);
+  const obj = await readObjectRaw(env, repoId, oid, cacheCtx, 0);
   if (!obj || obj.type !== "commit") throw new Error("Not a commit");
   const text = new TextDecoder().decode(obj.payload);
   const parsed = parseCommitText(text);
-  const { tree, parents, author, committer, message } = parsed;
-  return { oid, tree, parents, author, committer, message };
+  return { oid, ...parsed };
 }
 
 export async function listCommitsFirstParentRange(
@@ -41,41 +33,61 @@ export async function listCommitsFirstParentRange(
   limit: number,
   cacheCtx?: CacheContext
 ): Promise<CommitInfo[]> {
-  let oid = await resolveRef(env, repoId, start);
-  if (!oid && /^[0-9a-f]{40}$/i.test(start)) oid = start.toLowerCase();
-  // Peel annotated tag
-  if (oid) {
-    const obj = await readLooseObjectRaw(env, repoId, oid, cacheCtx);
-    if (obj && obj.type === "tag") {
-      const text = new TextDecoder().decode(obj.payload);
-      const m = text.match(/^object ([0-9a-f]{40})/m);
-      if (m) oid = m[1];
-    }
-  }
+  let oid = await resolveRef(env, repoId, start, cacheCtx);
   if (!oid) throw new Error("Ref not found");
+  const first = await readObjectRaw(env, repoId, oid, cacheCtx, 0);
+  if (first?.type === "tag") {
+    const target = parseTagTarget(first.payload);
+    if (!target || target.targetType !== "commit") throw new Error("Not a commit");
+    oid = target.targetOid;
+  }
+  const log = createLogger(env.LOG_LEVEL, { service: "CommitHistory", repoId });
   const seen = new Set<string>();
+  const unavailable = new Set<string>();
+  const commits: CommitInfo[] = [];
 
-  const targetOids: string[] = [];
-  let index = 0;
-  while (oid && !seen.has(oid) && targetOids.length < limit) {
-    seen.add(oid);
-    if (index >= offset) {
-      targetOids.push(oid);
+  // Numbered bookmarks and Newer links may skip a long prefix. Load only
+  // the validated sidecars we visit. Older packs can lack one, in which case
+  // the ordinary commit reader remains authoritative for that pack.
+  const skipCommit = async (current: string): Promise<string | undefined> => {
+    const location = await findObject(env, repoId, current, cacheCtx);
+    if (location && !unavailable.has(location.source.packKey)) {
+      const { source, objectIndex } = location;
+      try {
+        const refs = await loadPackRefView(env, source.packKey, source.idx, cacheCtx);
+        if (refs.type === "Ready" && getPackRefObjectType(refs.view, objectIndex) === "commit") {
+          // Commit references are ordered as tree, first parent, other parents.
+          const parent = getPackRefRawRefAt(refs.view, objectIndex, 1);
+          return parent ? bytesToHex(parent) : undefined;
+        }
+        log.debug("history:ref-index-unavailable", { packKey: source.packKey, status: refs.type });
+      } catch (error) {
+        log.warn("history:ref-index-read-failed", {
+          packKey: source.packKey,
+          error: String(error),
+        });
+      }
+      unavailable.add(source.packKey);
     }
-    const c = await readCommit(env, repoId, oid, cacheCtx);
-    index++;
-    oid = c.parents[0];
-  }
-  if (targetOids.length === 0) return [];
+    return (await readCommitInfo(env, repoId, current, cacheCtx)).parents[0];
+  };
 
-  const out: CommitInfo[] = [];
-  const CONCURRENCY = Math.max(1, Math.min(MAX_SIMULTANEOUS_CONNECTIONS, 6));
-  for (let i = 0; i < targetOids.length; i += CONCURRENCY) {
-    const batch = targetOids.slice(i, i + CONCURRENCY);
-    const infos = await Promise.all(batch.map((q) => readCommitInfo(env, repoId, q, cacheCtx)));
-    out.push(...infos);
+  while (oid && !seen.has(oid) && commits.length < limit) {
+    if ((cacheCtx?.memo?.subreqBudget ?? 1) <= 0) {
+      log.warn("history:soft-budget-exhausted", { offset, visited: seen.size });
+      throw new HttpError(503, "Commit history temporarily unavailable");
+    }
+    seen.add(oid);
+    if (seen.size <= offset) {
+      oid = await skipCommit(oid);
+      continue;
+    }
+    const info = await readCommitInfo(env, repoId, oid, cacheCtx);
+    commits.push(info);
+    oid = info.parents[0];
   }
-  return out;
+  log.debug("history:listed", { offset, visited: seen.size, count: commits.length });
+  return commits;
 }
 
 export async function listMergeSideFirstParent(

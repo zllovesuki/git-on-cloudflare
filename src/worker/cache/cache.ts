@@ -8,12 +8,22 @@
  */
 
 import { asBodyInit } from "@/worker/common/webtypes";
-import type { IdxView, PackCatalogRow, PackedObjectResult } from "@/worker/git/object-store/types";
+import type {
+  BoundedPackedObjectReadResult,
+  IdxView,
+  PackCatalogRow,
+  PackedObjectResult,
+  TooLargeBlob,
+} from "@/worker/git/object-store/types";
 import type { PackRefView, PackRefViewLoadResult } from "@/worker/git/pack/refIndex";
+import type { Limiter } from "@/worker/git/operations/limits";
 import { isRequestPrivate } from "./policy";
 
 const CACHE_NAME_JSON = "git-on-cf:json";
 const CACHE_NAME_OBJECTS = "git-on-cf:objects";
+
+export type CachedObject = Pick<PackedObjectResult, "type" | "payload">;
+export type ObjectRead = CachedObject | TooLargeBlob;
 
 /**
  * Optional per-request memoization store to avoid repeated upstream calls
@@ -23,7 +33,7 @@ export interface RequestMemo {
   /** Pin the repository for this request memo to prevent cross-repo contamination */
   repoId?: string;
   /** Object results by OID (git header removed) */
-  objects?: Map<string, { type: string; payload: Uint8Array } | undefined>;
+  objects?: Map<string, CachedObject | undefined>;
   /** Parsed references for objects: commit -> [tree, parents], tree -> [entries] */
   refs?: Map<string, string[]>;
   /** Active pack catalog snapshot for the current repo */
@@ -32,22 +42,22 @@ export interface RequestMemo {
   packCatalogPromise?: Promise<PackCatalogRow[]>;
   /** Parsed idx views keyed by full pack key */
   idxViews?: Map<string, IdxView>;
-  /** In-flight idx view loads keyed by pack key plus size hint when present */
+  /** In-flight idx view loads keyed by pack key and catalog size */
   idxViewPromises?: Map<string, Promise<IdxView | undefined>>;
   /** Parsed pack logical-reference sidecars keyed by pack key plus idx checksum */
   packRefViews?: Map<string, PackRefView>;
   /** In-flight pack logical-reference sidecar loads keyed by pack key plus idx checksum */
   packRefViewPromises?: Map<string, Promise<PackRefViewLoadResult>>;
   /** Worker-local packed object results */
-  packedObjects?: Map<string, PackedObjectResult | null>;
+  packedObjects?: Map<string, PackedObjectResult>;
   /** In-flight worker-local packed object reads */
-  packedObjectPromises?: Map<string, Promise<PackedObjectResult | undefined>>;
+  packedObjectPromises?: Map<string, Promise<BoundedPackedObjectReadResult>>;
   /** Small flags set for once-per-request log throttling and guards */
   flags?: Set<string>;
   /** Optional per-request soft subrequest budget to degrade before hitting platform hard limits */
   subreqBudget?: number;
   /** Optional concurrency limiter for upstream calls; must provide a run(label, fn) API */
-  limiter?: { run<T>(label: string, fn: () => Promise<T>): Promise<T> };
+  limiter?: Limiter;
 }
 
 /**
@@ -61,6 +71,9 @@ export interface CacheContext {
   /** Optional per-request memoization */
   memo?: RequestMemo;
 }
+
+/** Pack indexing and object lookup share request budgets without requiring an HTTP request. */
+export type MemoContext = Pick<CacheContext, "memo">;
 
 /**
  * Resolve the zone cache instance used for JSON payloads.
@@ -173,22 +186,40 @@ export function buildObjectCacheKey(req: Request, repoId: string, oid: string): 
   return new Request(u.toString(), { method: "GET" });
 }
 
-/**
- * Retrieve a git object from cache.
- *
- * @param keyReq - The cache key request
- * @returns Object data with type and payload, or null on miss
- */
-export async function cacheGetObject(
-  keyReq: Request
-): Promise<{ type: string; payload: Uint8Array } | null> {
+/** Leave the body unread so raw downloads can stream a cache hit. */
+export async function cacheMatchObject(keyReq: Request): Promise<Response | null> {
   try {
     const cache = await getObjectCache();
     const res = await cache.match(keyReq);
-    if (!res || !res.ok) return null;
+    return res?.ok ? res : null;
+  } catch {
+    return null;
+  }
+}
 
-    // Objects are stored as binary with type in header
-    const type = res.headers.get("X-Git-Type") || "blob";
+export async function cacheGetObject(
+  keyReq: Request,
+  maxBlobBytes = Infinity
+): Promise<ObjectRead | null> {
+  const res = await cacheMatchObject(keyReq);
+  if (!res) return null;
+  try {
+    const type = res.headers.get("X-Git-Type");
+    if (type !== "blob" && type !== "tree" && type !== "commit" && type !== "tag") {
+      await res.body?.cancel();
+      return null;
+    }
+    if (type === "blob" && Number.isFinite(maxBlobBytes)) {
+      // Older cache entries may lack an exact size. Fall back to a bounded
+      // pack read instead of buffering a potentially large body to find out.
+      const size = Number(res.headers.get("X-Git-Size") ?? res.headers.get("Content-Length") ?? -1);
+      if (!Number.isSafeInteger(size) || size < 0 || size > maxBlobBytes) {
+        await res.body?.cancel();
+        return Number.isSafeInteger(size) && size > maxBlobBytes
+          ? { type, tooLarge: true, size }
+          : null;
+      }
+    }
     const payload = new Uint8Array(await res.arrayBuffer());
     return { type, payload };
   } catch {
@@ -206,13 +237,14 @@ export async function cacheGetObject(
  */
 export async function cachePutObject(
   keyReq: Request,
-  type: string,
+  type: CachedObject["type"],
   payload: Uint8Array
 ): Promise<void> {
   try {
     const headers = new Headers();
     headers.set("Content-Type", "application/octet-stream");
     headers.set("X-Git-Type", type);
+    headers.set("X-Git-Size", String(payload.byteLength));
     // Git objects are immutable - cache for 1 year
     headers.set("Cache-Control", "public, max-age=31536000, immutable");
 
@@ -231,22 +263,22 @@ export async function cachePutObject(
  * @param cacheKey - The cache key request
  * @param loader - Function to load the data if not cached
  * @param ctx - ExecutionContext for waitUntil (optional)
+ * @param maxBlobBytes - Preview limit shared with the loader, in uncompressed bytes.
  * @returns The cached or loaded git object
  */
-export async function cacheOrLoadObject<T extends { type: string; payload: Uint8Array }>(
+export async function cacheOrLoadObject(
   cacheKey: Request,
-  loader: () => Promise<T | undefined>,
-  ctx?: ExecutionContext
-): Promise<T | undefined> {
+  loader: () => Promise<ObjectRead | undefined>,
+  ctx?: ExecutionContext,
+  maxBlobBytes?: number
+): Promise<ObjectRead | undefined> {
   // Try cache first
-  const cached = await cacheGetObject(cacheKey);
-  if (cached) {
-    return cached as T;
-  }
+  const cached = await cacheGetObject(cacheKey, maxBlobBytes);
+  if (cached) return cached;
 
   // Load from source
   const result = await loader();
-  if (!result) return undefined;
+  if (!result || "tooLarge" in result) return result;
 
   // Save to cache in background if ctx is provided
   const savePromise = cachePutObject(cacheKey, result.type, result.payload);
@@ -316,7 +348,7 @@ export async function cacheOrLoadJSONForRequest<T>(
 
 /**
  * Variant of cacheOrLoadJSON where the TTL depends on the loaded value.
- * Useful when the response type determines TTL (e.g., tree listings vs blob metadata).
+ * A zero TTL skips serialization and storage, e.g. for incomplete results.
  */
 export async function cacheOrLoadJSONWithTTL<T>(
   cacheKey: Request,
@@ -334,6 +366,7 @@ export async function cacheOrLoadJSONWithTTL<T>(
 
   // Resolve TTL and save in background
   const ttl = Math.max(0, Math.floor(ttlResolver(result)));
+  if (ttl === 0) return result;
   const savePromise = cachePutJSON(cacheKey, result, ttl);
   if (ctx) ctx.waitUntil(savePromise);
   else savePromise.catch(() => {});

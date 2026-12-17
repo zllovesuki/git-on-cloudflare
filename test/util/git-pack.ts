@@ -1,11 +1,12 @@
 import { asBufferSource, deflate, hexToBytes, zeroOid } from "@/worker/common";
-import type { GitObjectType } from "@/worker/git";
-import { concatChunks, encodeObjHeader, encodeOfsDeltaDistance, objTypeCode } from "@/worker/git";
-
-type PackObjectEntry = {
-  type: GitObjectType;
-  payload: Uint8Array;
-};
+import type { CachedObject } from "@/worker/cache";
+import {
+  concatChunks,
+  createGitObject,
+  encodeObjHeader,
+  encodeOfsDeltaDistance,
+  objTypeCode,
+} from "@/worker/git";
 
 type OfsDeltaEntry = {
   type: "ofs-delta";
@@ -19,7 +20,7 @@ type RefDeltaEntry = {
   delta: Uint8Array;
 };
 
-type PackBuildEntry = PackObjectEntry | OfsDeltaEntry | RefDeltaEntry;
+type PackBuildEntry = CachedObject | OfsDeltaEntry | RefDeltaEntry;
 
 function encodeDeltaVarint(value: number): Uint8Array {
   if (!Number.isInteger(value) || value < 0) {
@@ -169,31 +170,18 @@ export async function buildPack(objects: PackBuildEntry[]): Promise<Uint8Array> 
   return out;
 }
 
-export async function makeCommit(treeOid: string, msg: string) {
+export async function makeCommit(treeOid: string, msg: string, parents: string[] = []) {
   const author = `You <you@example.com> 0 +0000`;
+  const parentLines = parents.map((oid) => `parent ${oid}\n`).join("");
   const payload = new TextEncoder().encode(
-    `tree ${treeOid}\n` + `author ${author}\n` + `committer ${author}\n\n${msg}`
+    `tree ${treeOid}\n${parentLines}author ${author}\ncommitter ${author}\n\n${msg}`
   );
-  const header = new TextEncoder().encode(`commit ${payload.byteLength}\0`);
-  const raw = new Uint8Array(header.length + payload.length);
-  raw.set(header, 0);
-  raw.set(payload, header.length);
-  const hash = await crypto.subtle.digest("SHA-1", raw);
-  const oid = Array.from(new Uint8Array(hash))
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
+  const { oid } = await createGitObject("commit", payload);
   return { oid, payload };
 }
 
-export async function makeTree(): Promise<{ oid: string; payload: Uint8Array }> {
-  const payload = new Uint8Array(0);
-  const header = new TextEncoder().encode(`tree ${payload.byteLength}\0`);
-  const raw = new Uint8Array(header.length + payload.length);
-  raw.set(header, 0);
-  raw.set(payload, header.length);
-  const oid = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-1", raw)))
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
+export async function makeTree(payload: Uint8Array = new Uint8Array(0)) {
+  const { oid } = await createGitObject("tree", payload);
   return { oid, payload };
 }
 

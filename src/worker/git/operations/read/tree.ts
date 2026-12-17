@@ -1,9 +1,9 @@
 import type { CacheContext } from "@/worker/cache";
 import type { TreeEntry } from "./types";
-import { readLooseObjectRaw, parseTree } from "./objects";
+import { MAX_PREVIEW_BYTES, readBlob, readObjectRaw, parseTree } from "./objects";
 import { resolveRef } from "./refs";
-import { readCommit } from "./commits";
-import { parseTagTarget } from "@/worker/git/core";
+import { readCommitInfo } from "./commits";
+import { parseCommitText, parseTagTarget } from "@/worker/git/core";
 
 export async function readTree(
   env: Env,
@@ -11,11 +11,82 @@ export async function readTree(
   oid: string,
   cacheCtx?: CacheContext
 ): Promise<TreeEntry[]> {
-  const obj = await readLooseObjectRaw(env, repoId, oid, cacheCtx);
+  const obj = await readObjectRaw(env, repoId, oid, cacheCtx, 0);
   if (!obj || obj.type !== "tree") {
     throw new Error("Not a tree");
   }
   return parseTree(obj.payload);
+}
+
+/** Follow one Git path without reading the leaf's contents or unrelated subtrees. */
+export async function findTreeEntry(
+  env: Env,
+  repoId: string,
+  treeOid: string,
+  parts: string[],
+  cacheCtx?: CacheContext
+): Promise<TreeEntry | undefined> {
+  let current = treeOid;
+  for (let index = 0; index < parts.length; index++) {
+    const entries = await readTree(env, repoId, current, cacheCtx);
+    const entry = entries.find((item) => item.name === parts[index]);
+    if (!entry || index === parts.length - 1) return entry;
+    if (!isTreeMode(entry.mode)) return undefined;
+    current = entry.oid;
+  }
+  return undefined;
+}
+
+type PathTarget = {
+  type: "tree" | "blob";
+  oid: string;
+  base: string;
+  size?: number;
+};
+
+export async function resolvePath(
+  env: Env,
+  repoId: string,
+  ref: string,
+  path?: string,
+  cacheCtx?: CacheContext
+): Promise<PathTarget> {
+  const startOid = await resolveRef(env, repoId, ref, cacheCtx);
+  if (!startOid) throw new Error("Ref not found");
+
+  // A direct blob OID is a supported ref. Apply the same preview limit here
+  // as for a blob located by walking a commit's tree.
+  const startObj = await readObjectRaw(env, repoId, startOid, cacheCtx, MAX_PREVIEW_BYTES);
+  if (!startObj) throw new Error("Object not found");
+
+  let currentTreeOid: string;
+  if (startObj.type === "commit") {
+    currentTreeOid = parseCommitText(new TextDecoder().decode(startObj.payload)).tree;
+  } else if (startObj.type === "tree") {
+    currentTreeOid = startOid;
+  } else if (startObj.type === "tag") {
+    const t = parseTagTarget(startObj.payload);
+    if (!t || !t.targetOid) throw new Error("Unsupported object type");
+    const target = t.targetOid;
+    const { tree } = await readCommitInfo(env, repoId, target, cacheCtx);
+    currentTreeOid = tree;
+  } else if (startObj.type === "blob") {
+    if (path && path !== "") throw new Error("Path not a directory");
+    return {
+      type: "blob",
+      oid: startOid,
+      base: "",
+      size: "tooLarge" in startObj ? startObj.size : startObj.payload.byteLength,
+    };
+  } else {
+    throw new Error("Unsupported object type");
+  }
+
+  const parts = (path || "").split("/").filter(Boolean);
+  if (!parts.length) return { type: "tree", oid: currentTreeOid, base: "" };
+  const entry = await findTreeEntry(env, repoId, currentTreeOid, parts, cacheCtx);
+  if (!entry) throw new Error("Path not found");
+  return { type: isTreeMode(entry.mode) ? "tree" : "blob", oid: entry.oid, base: parts.join("/") };
 }
 
 export async function readPath(
@@ -25,70 +96,19 @@ export async function readPath(
   path?: string,
   cacheCtx?: CacheContext
 ): Promise<ReadPathResult> {
-  let startOid: string | undefined = await resolveRef(env, repoId, ref);
-  if (!startOid && /^[0-9a-f]{40}$/i.test(ref)) startOid = ref.toLowerCase();
-  if (!startOid) throw new Error("Ref not found");
-
-  const startObj = await readLooseObjectRaw(env, repoId, startOid, cacheCtx);
-  if (!startObj) throw new Error("Object not found");
-
-  let currentTreeOid: string | undefined;
-  if (startObj.type === "commit") {
-    const { tree } = await readCommit(env, repoId, startOid, cacheCtx);
-    currentTreeOid = tree;
-  } else if (startObj.type === "tree") {
-    currentTreeOid = startOid;
-  } else if (startObj.type === "tag") {
-    const t = parseTagTarget(startObj.payload);
-    if (!t || !t.targetOid) throw new Error("Unsupported object type");
-    const target = t.targetOid;
-    const { tree } = await readCommit(env, repoId, target, cacheCtx);
-    currentTreeOid = tree;
-  } else if (startObj.type === "blob") {
-    if (path && path !== "") throw new Error("Path not a directory");
-    return { type: "blob", oid: startOid, content: startObj.payload, base: "" };
-  } else {
-    throw new Error("Unsupported object type");
+  const { type, oid, base, size } = await resolvePath(env, repoId, ref, path, cacheCtx);
+  if (type === "tree") {
+    return { type, base, entries: await readTree(env, repoId, oid, cacheCtx) };
   }
-
-  const parts = (path || "").split("/").filter(Boolean);
-  let base = "";
-  for (let i = 0; i < parts.length; i++) {
-    const entries = await readTree(env, repoId, currentTreeOid, cacheCtx);
-    const ent = entries.find((e) => e.name === parts[i]);
-    if (!ent) throw new Error("Path not found");
-    base = parts.slice(0, i + 1).join("/");
-    if (ent.mode.startsWith("40000")) {
-      currentTreeOid = ent.oid;
-      if (i === parts.length - 1) {
-        const finalEntries = await readTree(env, repoId, currentTreeOid, cacheCtx);
-        return { type: "tree", entries: finalEntries, base };
-      }
-    } else {
-      if (i !== parts.length - 1) throw new Error("Path not a directory");
-      const MAX_SIZE = 5 * 1024 * 1024;
-      const blob = await readLooseObjectRaw(env, repoId, ent.oid, cacheCtx);
-      if (!blob || blob.type !== "blob") throw new Error("Not a blob");
-
-      // Pack reads are authoritative here, so the UI size gate must be based
-      // on the resolved blob payload instead of legacy loose-object metadata.
-      const actualSize = blob.payload.byteLength;
-      if (actualSize > MAX_SIZE) {
-        return {
-          type: "blob",
-          oid: ent.oid,
-          content: new Uint8Array(0),
-          base,
-          size: actualSize,
-          tooLarge: true,
-        };
-      }
-
-      return { type: "blob", oid: ent.oid, content: blob.payload, base };
-    }
+  if (size !== undefined && size > MAX_PREVIEW_BYTES) {
+    return { type, oid, base, content: new Uint8Array(0), size, tooLarge: true };
   }
-  const rootEntries = await readTree(env, repoId, currentTreeOid, cacheCtx);
-  return { type: "tree", entries: rootEntries, base };
+  const blob = await readBlob(env, repoId, oid, cacheCtx);
+  if (blob.tooLarge) {
+    return { type, oid, base, content: new Uint8Array(0), size: blob.size, tooLarge: true };
+  }
+  if (blob.type !== "blob" || !blob.content) throw new Error("Not a blob");
+  return { type, oid, base, content: blob.content };
 }
 
 export type ReadPathResult =

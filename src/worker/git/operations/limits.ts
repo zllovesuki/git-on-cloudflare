@@ -1,8 +1,8 @@
-import type { CacheContext } from "@/worker/cache";
+import type { MemoContext } from "@/worker/cache";
 
-// Global caps
-export const MAX_SIMULTANEOUS_CONNECTIONS = 6; // Cloudflare per-request connection limit
-export const DEFAULT_SUBREQUEST_BUDGET = 900; // soft budget before hard cap (~1000)
+// Request policy. Platform quotas depend on the plan and Worker configuration.
+export const MAX_SIMULTANEOUS_CONNECTIONS = 6;
+export const DEFAULT_SUBREQUEST_BUDGET = 900;
 
 // Structural limiter type compatible with RequestMemo.limiter
 export type Limiter = { run<T>(label: string, fn: () => Promise<T>): Promise<T> };
@@ -47,18 +47,15 @@ export class SubrequestLimiter {
   }
 }
 
-export function getLimiter(cacheCtx?: CacheContext): Limiter {
-  const fallback: Limiter = new SubrequestLimiter(MAX_SIMULTANEOUS_CONNECTIONS);
-  if (!cacheCtx) return fallback as Limiter;
-  cacheCtx.memo = cacheCtx.memo || {};
-  if (!cacheCtx.memo.limiter) {
-    cacheCtx.memo.limiter = new SubrequestLimiter(MAX_SIMULTANEOUS_CONNECTIONS);
-  }
-  return cacheCtx.memo.limiter as Limiter;
+export function getLimiter(cacheCtx?: MemoContext): Limiter {
+  if (!cacheCtx) return new SubrequestLimiter(MAX_SIMULTANEOUS_CONNECTIONS);
+  cacheCtx.memo ??= {};
+  cacheCtx.memo.limiter ??= new SubrequestLimiter(MAX_SIMULTANEOUS_CONNECTIONS);
+  return cacheCtx.memo.limiter;
 }
 
 // Decrement subrequest soft budget; returns false when budget exhausted
-export function countSubrequest(cacheCtx?: CacheContext, n = 1): boolean {
+export function countSubrequest(cacheCtx?: MemoContext, n = 1): boolean {
   if (!cacheCtx) return true; // nothing to track
   cacheCtx.memo = cacheCtx.memo || {};
   const cur = cacheCtx.memo.subreqBudget ?? DEFAULT_SUBREQUEST_BUDGET;

@@ -3,6 +3,7 @@ import { sameOriginViolation } from "@/worker/auth/origin";
 import { safeParseJsonRequest } from "@/shared/web";
 import type { RepositoryDeleteMessage } from "@/worker/tasks/queue";
 import { resolveAdminApiRepoAccess, type AdminRepoAccess } from "./ui/helpers";
+import { inspectRepositoryObject } from "./adminDebug";
 import type { AppContext, AppRouter } from "./hono";
 import {
   AdminCompactionRequestSchema,
@@ -165,18 +166,17 @@ export function registerAdminRoutes(router: AppRouter) {
   router.get(`/:owner/:repo/admin/debug-commit/:commit`, async (c) => {
     const gate = await requireRepoAdmin(c);
     if (gate.kind === "response") return gate.response;
-    const { route, limiter } = gate;
-    const commit = c.req.param("commit");
+    const { route } = gate;
+    const commit = c.req.param("commit").toLowerCase();
     if (!isValidOid(commit)) {
       return new Response("Invalid commit\n", { status: 400 });
     }
-    const stub = getRepoStub(c.env, route.doName);
     try {
-      const result = await limiter.run("do:admin-debug-commit", () =>
-        stub.debugCheckCommit(commit)
-      );
+      const result = await inspectRepositoryObject(c, route.doName, commit, "commit");
       return json(result);
     } catch (e) {
+      const log = c.var.logFor({ service: "AdminDebug", repoId: route.doName });
+      log.error("admin-debug:commit-failed", { oid: commit, error: String(e) });
       return json({ error: String(e) }, 500);
     }
   });
@@ -184,16 +184,17 @@ export function registerAdminRoutes(router: AppRouter) {
   router.get(`/:owner/:repo/admin/debug-oid/:oid`, async (c) => {
     const gate = await requireRepoAdmin(c);
     if (gate.kind === "response") return gate.response;
-    const { route, limiter } = gate;
+    const { route } = gate;
     const oid = c.req.param("oid");
     if (!isValidOid(oid)) {
       return new Response("Invalid OID\n", { status: 400 });
     }
-    const stub = getRepoStub(c.env, route.doName);
     try {
-      const result = await limiter.run("do:admin-debug-oid", () => stub.debugCheckOid(oid));
+      const result = await inspectRepositoryObject(c, route.doName, oid, "oid");
       return json(result);
     } catch (e) {
+      const log = c.var.logFor({ service: "AdminDebug", repoId: route.doName });
+      log.error("admin-debug:oid-failed", { oid, error: String(e) });
       return json({ error: String(e) }, 500);
     }
   });

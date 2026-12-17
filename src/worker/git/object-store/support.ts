@@ -1,10 +1,8 @@
-import type { CacheContext } from "@/worker/cache";
+import type { MemoContext } from "@/worker/cache";
 import type { PackedObjectCandidate } from "./candidates";
 import type { PackedObjectResult } from "./types";
 
 import { createLogger } from "@/worker/common";
-
-export type ResolvedLocation = PackedObjectCandidate;
 
 export function typeCodeToObjectType(typeCode: number) {
   switch (typeCode) {
@@ -21,7 +19,7 @@ export function typeCodeToObjectType(typeCode: number) {
   }
 }
 
-export function ensureMemo(cacheCtx: CacheContext | undefined, repoId: string) {
+export function ensureMemo(cacheCtx: MemoContext | undefined, repoId: string) {
   if (!cacheCtx) return;
   if (!cacheCtx.memo || (cacheCtx.memo.repoId && cacheCtx.memo.repoId !== repoId)) {
     cacheCtx.memo = { repoId };
@@ -30,7 +28,7 @@ export function ensureMemo(cacheCtx: CacheContext | undefined, repoId: string) {
   if (!cacheCtx.memo.repoId) cacheCtx.memo.repoId = repoId;
 }
 
-export function logOnce(cacheCtx: CacheContext | undefined, flag: string, fn: () => void) {
+export function logOnce(cacheCtx: MemoContext | undefined, flag: string, fn: () => void) {
   if (!cacheCtx) {
     fn();
     return;
@@ -50,7 +48,7 @@ export function getPackedObjectStoreLogger(env: Env, repoId: string) {
 }
 
 export function toPackedObjectResult(
-  location: ResolvedLocation,
+  location: PackedObjectCandidate,
   type: PackedObjectResult["type"],
   payload: Uint8Array
 ): PackedObjectResult {
@@ -63,22 +61,4 @@ export function toPackedObjectResult(
     type,
     payload,
   };
-}
-
-export function logPackedObjectMismatch(args: {
-  env: Env;
-  repoId: string;
-  oid: string;
-  reason: string;
-  details?: Record<string, unknown>;
-}) {
-  const log = createLogger(args.env.LOG_LEVEL, {
-    service: "PackedObjectShadow",
-    repoId: args.repoId,
-  });
-  log.warn("shadow:mismatch", {
-    oid: args.oid,
-    reason: args.reason,
-    ...(args.details || {}),
-  });
 }

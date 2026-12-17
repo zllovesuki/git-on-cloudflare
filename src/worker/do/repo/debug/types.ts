@@ -1,4 +1,4 @@
-import type { Head, RepoLease } from "../repoState";
+import type { Head, ObjKey, RepoLease, RepoStateSchema } from "../repoState";
 import type { PackCatalogRow } from "../db/schema";
 
 export type DebugPackState = {
@@ -40,6 +40,14 @@ export type DebugStateSnapshot = {
   looseR2SampleBytes?: number;
   looseR2SampleCount?: number;
   looseR2Truncated?: boolean;
+};
+
+export type DebugObjectKind = "oid" | "commit";
+
+export type DebugObjectSnapshot = {
+  catalog: PackCatalogRow[];
+  hasLoose: boolean;
+  looseData?: RepoStateSchema[ObjKey];
 };
 
 export type DebugCommitCheck = {

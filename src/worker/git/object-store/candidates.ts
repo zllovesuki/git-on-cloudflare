@@ -29,20 +29,9 @@ export type CandidateCollectionOptions = {
   excludePackKey?: string;
 };
 
-type NormalizedOid = {
-  oidHex: string;
-  oidBytes: Uint8Array;
-};
-
-function normalizeOid(oid: string | Uint8Array): NormalizedOid | undefined {
-  if (typeof oid === "string") {
-    const oidHex = oid.toLowerCase();
-    if (oidHex.length !== 40) return undefined;
-    return { oidHex, oidBytes: hexToBytes(oidHex) };
-  }
-
-  if (oid.byteLength !== 20) return undefined;
-  return { oidHex: bytesToHex(oid), oidBytes: oid };
+function normalizeOidBytes(oid: string | Uint8Array): Uint8Array | undefined {
+  if (typeof oid === "string") return oid.length === 40 ? hexToBytes(oid) : undefined;
+  return oid.byteLength === 20 ? oid : undefined;
 }
 
 function oidAtIndexMatches(rawNames: Uint8Array, index: number, oidBytes: Uint8Array): boolean {
@@ -53,11 +42,11 @@ function oidAtIndexMatches(rawNames: Uint8Array, index: number, oidBytes: Uint8A
   return true;
 }
 
-function candidateFromIndex(
+export function candidateFromIndex(
   source: IndexedPackSource,
   packSlot: number,
   objectIndex: number,
-  oidHex: string
+  oidHex?: string
 ): PackedObjectCandidate | undefined {
   const nextOffset = getNextOffsetByIndex(source.idx, objectIndex);
   if (nextOffset === undefined) return undefined;
@@ -68,7 +57,7 @@ function candidateFromIndex(
     objectIndex,
     offset: source.idx.offsets[objectIndex],
     nextOffset,
-    oid: oidHex,
+    oid: oidHex ?? getOidHexAt(source.idx, objectIndex),
   };
 }
 
@@ -81,22 +70,19 @@ function candidateFromIndex(
  * one arbitrary duplicate.
  */
 export function findOidRunInIdx(idx: IdxView, oid: string | Uint8Array): OidRun | undefined {
-  const normalized = normalizeOid(oid);
-  if (!normalized) return undefined;
+  const oidBytes = normalizeOidBytes(oid);
+  if (!oidBytes) return undefined;
 
-  const hitIndex = findOidIndexFromBytes(idx, normalized.oidBytes);
+  const hitIndex = findOidIndexFromBytes(idx, oidBytes);
   if (hitIndex < 0) return undefined;
 
   let startIndex = hitIndex;
-  while (startIndex > 0 && oidAtIndexMatches(idx.rawNames, startIndex - 1, normalized.oidBytes)) {
+  while (startIndex > 0 && oidAtIndexMatches(idx.rawNames, startIndex - 1, oidBytes)) {
     startIndex--;
   }
 
   let endIndex = hitIndex;
-  while (
-    endIndex + 1 < idx.count &&
-    oidAtIndexMatches(idx.rawNames, endIndex + 1, normalized.oidBytes)
-  ) {
+  while (endIndex + 1 < idx.count && oidAtIndexMatches(idx.rawNames, endIndex + 1, oidBytes)) {
     endIndex++;
   }
 
@@ -115,19 +101,21 @@ export function collectPackedObjectCandidates(
   oid: string | Uint8Array,
   options: CandidateCollectionOptions = {}
 ): PackedObjectCandidate[] {
-  const normalized = normalizeOid(oid);
-  if (!normalized) return [];
+  const oidBytes = normalizeOidBytes(oid);
+  if (!oidBytes) return [];
 
   const candidates: PackedObjectCandidate[] = [];
+  let oidHex: string | undefined;
   for (let packSlot = 0; packSlot < sources.length; packSlot++) {
     const source = sources[packSlot]!;
     if (source.packKey === options.excludePackKey) continue;
 
-    const run = findOidRunInIdx(source.idx, normalized.oidBytes);
+    const run = findOidRunInIdx(source.idx, oidBytes);
     if (!run) continue;
 
+    oidHex ??= typeof oid === "string" ? oid.toLowerCase() : bytesToHex(oid);
     for (let objectIndex = run.startIndex; objectIndex <= run.endIndex; objectIndex++) {
-      const candidate = candidateFromIndex(source, packSlot, objectIndex, normalized.oidHex);
+      const candidate = candidateFromIndex(source, packSlot, objectIndex, oidHex);
       if (candidate) candidates.push(candidate);
     }
   }
@@ -144,17 +132,17 @@ export function findFirstPackedObjectCandidate(
   oid: string | Uint8Array,
   options: CandidateCollectionOptions = {}
 ): PackedObjectCandidate | undefined {
-  const normalized = normalizeOid(oid);
-  if (!normalized) return undefined;
+  const oidBytes = normalizeOidBytes(oid);
+  if (!oidBytes) return undefined;
 
   for (let packSlot = 0; packSlot < sources.length; packSlot++) {
     const source = sources[packSlot]!;
     if (source.packKey === options.excludePackKey) continue;
 
-    const objectIndex = findOidIndexFromBytes(source.idx, normalized.oidBytes);
+    const objectIndex = findOidIndexFromBytes(source.idx, oidBytes);
     if (objectIndex < 0) continue;
 
-    return candidateFromIndex(source, packSlot, objectIndex, getOidHexAt(source.idx, objectIndex));
+    return candidateFromIndex(source, packSlot, objectIndex);
   }
 
   return undefined;
