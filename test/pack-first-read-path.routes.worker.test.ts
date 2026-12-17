@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { env, exports as workerExports } from "cloudflare:workers";
-import { asTypedStorage, type RepoStateSchema } from "@/worker/do/repo/repoState";
-import { computeNeededFast } from "@/worker/git/operations/fetch/neededFast";
+import { getRepoStub } from "@/worker/common";
+import { asTypedStorage, objKey, type RepoStateSchema } from "@/worker/do/repo/repoState";
+import { getDb, supersedePackCatalogRows } from "@/worker/do/repo/db";
+import {
+  buildServeUploadPackPlan,
+  loadUploadPackSnapshot,
+} from "@/worker/git/operations/fetch/plan";
+import { selectedOids } from "./util/pack-ref-index";
 import { packRefsKey } from "@/worker/keys";
 import {
   deleteLooseObjectCopies,
@@ -23,13 +29,16 @@ describe("pack-first read path routes", () => {
 
     await deleteLooseObjectCopies(env, seeded.getStub, seeded.objectOids);
 
-    const needed = await computeNeededFast(
+    const loaded = await loadUploadPackSnapshot(env, repoId);
+    if (loaded.type !== "Ready") throw new Error(loaded.reason);
+    const plan = await buildServeUploadPackPlan(
       env,
       repoId,
+      loaded.snapshot,
       [seeded.nextCommit.oid],
       [seeded.baseCommit.oid]
     );
-    expect(new Set(needed)).toEqual(
+    expect(new Set(selectedOids(plan.snapshot.packs, plan.neededEntries))).toEqual(
       new Set([seeded.nextCommit.oid, seeded.nextTree.oid, seeded.nextBlob.oid])
     );
 
@@ -51,7 +60,7 @@ describe("pack-first read path routes", () => {
     );
     expect(ackResponse.status).toBe(200);
     const ackLines = decodePktTextLines(new Uint8Array(await ackResponse.arrayBuffer()));
-    expect(ackLines).toContain(`ACK ${seeded.baseCommit.oid} ready`);
+    expect(ackLines).toEqual(["acknowledgments", `ACK ${seeded.baseCommit.oid}`]);
 
     const fetchResponse = await workerExports.default.fetch(
       `https://example.com/${owner}/${repo}/git-upload-pack`,
@@ -110,7 +119,7 @@ describe("pack-first read path routes", () => {
     expect(diffJson.patch).toContain("+version two");
   });
 
-  it("keeps admin debug endpoints on the shared DO contract after loose copies are deleted", async () => {
+  it("reports commit and OID diagnostics from the active packs without loose copies", async () => {
     const owner = "o";
     const repo = uniqueRepoId("pack-debug-contract");
     const seededRepo = await setupRepoForTests(env, owner, repo);
@@ -123,42 +132,76 @@ describe("pack-first read path routes", () => {
       { headers: { Cookie: seededRepo.cookieHeader } }
     );
     expect(commitResponse.status).toBe(200);
-    const commitJson = (await commitResponse.json()) as {
-      commit?: { oid?: string; tree?: string; parents?: string[] };
-      presence?: {
-        hasLooseCommit?: boolean;
-        hasLooseTree?: boolean;
-        hasR2LooseTree?: boolean;
-      };
-      membership?: Record<string, { hasCommit?: boolean; hasTree?: boolean }>;
-      inPacks?: unknown;
-    };
-    expect(commitJson.commit?.oid).toBe(seeded.nextCommit.oid);
-    expect(commitJson.commit?.tree).toBe(seeded.nextTree.oid);
-    expect(commitJson.presence?.hasLooseCommit).toBe(false);
-    expect(commitJson.presence?.hasLooseTree).toBe(false);
-    expect(commitJson.presence?.hasR2LooseTree).toBe(false);
-    expect(commitJson.membership?.[seeded.packKeys[0]]).toEqual({
-      hasCommit: true,
-      hasTree: true,
+    expect(await commitResponse.json()).toEqual({
+      commit: {
+        oid: seeded.nextCommit.oid,
+        tree: seeded.nextTree.oid,
+        parents: [seeded.baseCommit.oid],
+      },
+      presence: { hasLooseCommit: false, hasLooseTree: false, hasR2LooseTree: false },
+      membership: { [seeded.packKeys[0]]: { hasCommit: true, hasTree: true } },
     });
-    expect(commitJson.inPacks).toBeUndefined();
 
     const oidResponse = await workerExports.default.fetch(
       `https://example.com/${owner}/${repo}/admin/debug-oid/${seeded.nextBlob.oid}`,
       { headers: { Cookie: seededRepo.cookieHeader } }
     );
     expect(oidResponse.status).toBe(200);
-    const oidJson = (await oidResponse.json()) as {
-      oid?: string;
-      presence?: { hasLoose?: boolean; hasR2Loose?: boolean; hasPacked?: boolean };
-      inPacks?: string[];
-    };
-    expect(oidJson.oid).toBe(seeded.nextBlob.oid);
-    expect(oidJson.presence?.hasLoose).toBe(false);
-    expect(oidJson.presence?.hasR2Loose).toBe(false);
-    expect(oidJson.presence?.hasPacked).toBeUndefined();
-    expect(oidJson.inPacks).toEqual([seeded.packKeys[0]]);
+    expect(await oidResponse.json()).toEqual({
+      oid: seeded.nextBlob.oid,
+      presence: { hasLoose: false, hasR2Loose: false },
+      inPacks: [seeded.packKeys[0]],
+    });
+  });
+
+  it("keeps legacy DO-only commit diagnostics for an opaque storage name", async () => {
+    const owner = "o";
+    const repo = uniqueRepoId("pack-debug-loose");
+    const { cookieHeader, doName } = await setupRepoForTests(env, owner, repo, {
+      doName: `repo:${crypto.randomUUID()}`,
+    });
+    const { commitOid, treeOid } = await getRepoStub(env, doName).seedMinimalRepo(false);
+    const response = await workerExports.default.fetch(
+      `https://example.com/${owner}/${repo}/admin/debug-commit/${commitOid.toUpperCase()}`,
+      { headers: { Cookie: cookieHeader } }
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      commit: { oid: commitOid, tree: treeOid, parents: [] },
+      presence: { hasLooseCommit: true, hasLooseTree: true, hasR2LooseTree: false },
+      membership: {},
+    });
+  });
+
+  it("reports superseded membership but only decodes active or loose commits", async () => {
+    const owner = "o";
+    const repo = uniqueRepoId("pack-debug-old");
+    const { cookieHeader, doName } = await setupRepoForTests(env, owner, repo);
+    const seeded = await seedPackFirstRepo(doName);
+    const oid = seeded.nextCommit.oid;
+    await runDOWithRetry(seeded.getStub, async (_instance, state) => {
+      await supersedePackCatalogRows(getDb(state.storage), seeded.packKeys);
+      // Only R2 has a loose commit. Both stores still have the loose tree.
+      await state.storage.delete(objKey(oid));
+    });
+    const url = `https://example.com/${owner}/${repo}/admin/debug-commit/${oid}`;
+    const headers = { Cookie: cookieHeader };
+    const loose = await workerExports.default.fetch(url, { headers });
+    expect(loose.status).toBe(200);
+    expect(await loose.json()).toEqual({
+      commit: { oid, tree: seeded.nextTree.oid, parents: [seeded.baseCommit.oid] },
+      presence: { hasLooseCommit: false, hasLooseTree: true, hasR2LooseTree: true },
+      membership: { [seeded.packKeys[0]]: { hasCommit: true, hasTree: true } },
+    });
+
+    await deleteLooseObjectCopies(env, seeded.getStub, seeded.objectOids);
+    const superseded = await workerExports.default.fetch(url, { headers });
+    expect(superseded.status).toBe(200);
+    expect(await superseded.json()).toEqual({
+      commit: { oid, parents: [] },
+      presence: { hasLooseCommit: false, hasLooseTree: false, hasR2LooseTree: false },
+      membership: { [seeded.packKeys[0]]: { hasCommit: true, hasTree: false } },
+    });
   });
 
   it("renders pack .refs sidecar status on the admin page", async () => {

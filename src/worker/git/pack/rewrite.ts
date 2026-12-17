@@ -1,14 +1,15 @@
-import type { OrderedPackSnapshot } from "@/worker/git/operations/fetch/types";
+import type { OrderedPackSnapshot, SelectedPackEntries } from "@/worker/git/operations/fetch/types";
 
 import { createLogger } from "@/worker/common";
 import {
   buildSelection,
   buildOutputOrder,
   canPassthroughSinglePack,
-  computeHeaderLengths,
+  computeOutputOffsets,
 } from "./rewrite/plan";
 import {
   ensurePackReadState,
+  type PackReadState,
   type RewriteFailure,
   type RewriteFailureRecorder,
   type RewriteOptions,
@@ -21,15 +22,18 @@ export type PackRewriteResult =
 
 export async function rewritePackResult(
   env: Env,
-  snapshot: OrderedPackSnapshot,
-  neededOids: string[],
-  options?: RewriteOptions
+  source: OrderedPackSnapshot,
+  needed: SelectedPackEntries,
+  options: RewriteOptions
 ): Promise<PackRewriteResult> {
   const log = createLogger(env.LOG_LEVEL, { service: "PackRewrite" });
   const startedAt = Date.now();
   const warnedFlags = new Set<string>();
-  const failure: RewriteFailureRecorder = options?.failure || {};
+  const failure: RewriteFailureRecorder = options.failure ?? {};
   const rewriteOptions: RewriteOptions = { ...options, failure };
+  // A compaction may append fallback indexes to its working order. The
+  // caller's source snapshot stays immutable, including on failed rewrites.
+  const snapshot = options.loadNextFallbackPack ? { packs: [...source.packs] } : source;
 
   function failed(reason: string, retryable: boolean, details?: Record<string, unknown>) {
     return {
@@ -41,28 +45,8 @@ export async function rewritePackResult(
   if (rewriteOptions.signal?.aborted) {
     return failed("aborted", true);
   }
-  if (!rewriteOptions.limiter) {
-    throw new Error("rewrite: limiter required");
-  }
-  if (!rewriteOptions.countSubrequest) {
-    throw new Error("rewrite: countSubrequest required");
-  }
 
-  const selection = await buildSelection(
-    env,
-    snapshot,
-    neededOids,
-    log,
-    warnedFlags,
-    rewriteOptions
-  );
-  if (!selection) {
-    return failed("selection-failed", true, { needed: neededOids.length });
-  }
-
-  const { table, readerStates } = selection;
-
-  if (canPassthroughSinglePack(snapshot, table)) {
+  async function passthrough(readerStates: Map<number, PackReadState>): Promise<PackRewriteResult> {
     const readState = await ensurePackReadState(
       env,
       snapshot.packs[0]!,
@@ -75,7 +59,7 @@ export async function rewritePackResult(
 
     log.info("rewrite:passthrough", {
       packKey: snapshot.packs[0]?.packKey,
-      objects: table.count,
+      objects: snapshot.packs[0].idx.count,
     });
 
     return {
@@ -98,11 +82,44 @@ export async function rewritePackResult(
     };
   }
 
+  // The planner emits one position per distinct OID. If a complete catalog
+  // has only this pack and every row was selected, it needs no rewrite table.
+  // A source-only compaction snapshot can still have external REF_DELTA bases.
+  const allowPassthrough = !options.loadNextFallbackPack && options.allowOfsDelta !== false;
+  if (
+    allowPassthrough &&
+    snapshot.packs.length === 1 &&
+    needed.count === snapshot.packs[0].idx.count
+  ) {
+    return passthrough(new Map());
+  }
+
+  const selection = await buildSelection(env, snapshot, needed, log, warnedFlags, rewriteOptions);
+  if (!selection) {
+    return failed("selection-failed", true, { needed: needed.count });
+  }
+  const { table, readerStates } = selection;
+  // A partial selection can become complete when resolving delta bases.
+  if (allowPassthrough && canPassthroughSinglePack(snapshot, table)) {
+    return passthrough(readerStates);
+  }
+
   if (!buildOutputOrder(table, log)) {
     return failed("topology-incomplete", false, { selected: table.count });
   }
-  if (!computeHeaderLengths(table, log)) {
-    return failed("header-lengths-did-not-converge", false, { selected: table.count });
+  if (options.allowOfsDelta === false) {
+    // OFS and REF carry the same compressed delta program. Once all base
+    // slots are final, only the output type and base reference need changing.
+    // Preserve the original header length for the source payload offset.
+    for (let sel = 0; sel < table.count; sel++) {
+      if (table.typeCodes[sel] === 6) {
+        table.typeCodes[sel] = 7;
+        table.sizeVarBuf[sel * 5] |= 0x10;
+      }
+    }
+  }
+  if (!computeOutputOffsets(table, log)) {
+    return failed("invalid-output-layout", false, { selected: table.count });
   }
 
   return {
@@ -117,17 +134,7 @@ export async function rewritePackResult(
   };
 }
 
-export async function rewritePack(
-  env: Env,
-  snapshot: OrderedPackSnapshot,
-  neededOids: string[],
-  options?: RewriteOptions
-): Promise<ReadableStream<Uint8Array> | undefined> {
-  const result = await rewritePackResult(env, snapshot, neededOids, options);
-  return result.status === "ok" ? result.stream : undefined;
-}
-
-function countWholePackLoads(readerStates: Map<number, { wholePack?: Uint8Array }>): number {
+function countWholePackLoads(readerStates: Map<number, PackReadState>): number {
   let count = 0;
   for (const state of readerStates.values()) {
     if (state.wholePack) count++;

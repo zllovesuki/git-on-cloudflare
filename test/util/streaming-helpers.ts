@@ -150,7 +150,3 @@ export async function pushStreamingUpdate(
   await expectReportStatus(response, ["unpack ok", "ok refs/heads/main"]);
   return { commitOid: built.commit.oid, blob: built.blob, tree: built.tree, commit: built.commit };
 }
-
-export async function promoteToStreaming(_owner: string, _repo: string) {
-  // Streaming is the only mode after the closure release — nothing to do.
-}

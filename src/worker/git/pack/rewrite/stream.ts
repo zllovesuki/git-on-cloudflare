@@ -5,7 +5,7 @@ import type {
 import type { Logger } from "@/worker/common/logger";
 
 import { createDigestStream } from "@/worker/common";
-import { isResolveAbortedError } from "@/worker/git/pack/indexer/resolve/errors";
+import { createByteStream, readR2Chunks } from "@/worker/git/stream";
 import { encodeOfsDeltaDistance } from "../packMeta";
 import {
   WHOLE_PACK_MAX_BYTES,
@@ -38,8 +38,11 @@ function buildEntryHeaderBytes(table: SelectionTable, sel: number): Uint8Array |
   }
 
   if (type === 7) {
-    if (!table.baseOidRaw) return undefined;
-    const baseOidBytes = table.baseOidRaw.subarray(sel * 20, sel * 20 + 20);
+    // The finalized base slot always identifies the same OID, including
+    // when a duplicate had to be redirected or written as a full object.
+    const base = table.baseSlots[sel];
+    if (base < 0 || base >= table.count) return undefined;
+    const baseOidBytes = table.oidsRaw.subarray(base * 20, (base + 1) * 20);
     const out = new Uint8Array(svLen + 20);
     out.set(table.sizeVarBuf.subarray(svStart, svStart + svLen), 0);
     out.set(baseOidBytes, svLen);
@@ -51,20 +54,131 @@ function buildEntryHeaderBytes(table: SelectionTable, sel: number): Uint8Array |
 }
 
 // ---------------------------------------------------------------------------
-// Payload emission
+// Pack output and checksum
 // ---------------------------------------------------------------------------
 
-async function emitPackPayload(
-  controller: ReadableStreamDefaultController<Uint8Array>,
-  writer: WritableStreamDefaultWriter<Uint8Array>,
+function streamWithDigest(
+  body: (signal: AbortSignal) => AsyncGenerator<Uint8Array, void>,
+  log: Logger,
+  options: RewriteOptions,
+  onComplete?: () => void
+): ReadableStream<Uint8Array> {
+  return createByteStream(
+    async function* (signal) {
+      const digestStream = createDigestStream("SHA-1");
+      const writer = digestStream.getWriter();
+      let finished = false;
+      try {
+        for await (const chunk of body(signal)) {
+          signal.throwIfAborted();
+          await writer.write(chunk);
+          yield chunk;
+        }
+
+        signal.throwIfAborted();
+        await writer.close();
+        const trailer = new Uint8Array(await digestStream.digest);
+        finished = true;
+        onComplete?.();
+        yield trailer;
+      } finally {
+        if (!finished) {
+          // Aborting the writer also rejects the digest that would normally be
+          // read above. Consume that rejection on cancellation or source failure.
+          void digestStream.digest.catch(() => {});
+          await writer.abort();
+        }
+      }
+    },
+    log,
+    options.signal
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Passthrough stream (single pack, all objects selected)
+// ---------------------------------------------------------------------------
+
+export function createPassthroughStream(args: {
+  env: Env;
+  snapshotPack: OrderedPackSnapshotEntry;
+  readState: PackReadState;
+  log: Logger;
+  warnedFlags: Set<string>;
+  options: RewriteOptions;
+  onComplete?: () => void;
+}): ReadableStream<Uint8Array> {
+  const { env, snapshotPack, readState, log, warnedFlags, options } = args;
+  const { packKey, packBytes, idx } = snapshotPack;
+  async function* body(signal: AbortSignal) {
+    options.onProgress?.(`Enumerating objects: ${idx.count}, from 1 packs\n`);
+
+    if (readState.wholePack) {
+      if (readState.wholePack.length !== packBytes || packBytes < 20) {
+        throw new Error("rewrite: passthrough pack read failed");
+      }
+      yield readState.wholePack.subarray(0, packBytes - 20);
+    } else {
+      if (packBytes <= WHOLE_PACK_MAX_BYTES) {
+        throw new Error("rewrite: missing whole-pack preload for passthrough");
+      }
+
+      countRewriteSubrequest(log, warnedFlags, options, `rewrite-passthrough:${packKey}`, {
+        op: "r2:get-pack",
+        packKey,
+      });
+      log.debug("rewrite:passthrough-read", { packKey, packBytes });
+
+      // Hand off the reader as soon as R2 responds, keeping its limiter slot
+      // until EOF or cancellation. Read directly so a stalled read can be
+      // cancelled without waiting for a transform's pending pipe to drain.
+      const reader = await new Promise<ReadableStreamDefaultReader<Uint8Array>>(
+        (resolve, reject) => {
+          options.limiter
+            .run("r2:get-pack", async () => {
+              signal.throwIfAborted();
+              const packObject = await env.REPO_BUCKET.get(packKey);
+              if (!packObject?.body) {
+                throw new Error("rewrite: passthrough pack stream unavailable");
+              }
+              const reader = packObject.body.getReader();
+              resolve(reader);
+              await reader.closed;
+            })
+            .catch(reject);
+        }
+      );
+
+      // The snapshot records the complete size. Omit the original SHA-1 even
+      // when it spans two reads, without copying each chunk to retain its tail.
+      let remaining = packBytes;
+      for await (const chunk of readR2Chunks(reader, signal)) {
+        if (chunk.length > remaining) throw new Error("rewrite: oversized passthrough pack");
+        const bodyBytes = Math.min(chunk.length, remaining - 20);
+        remaining -= chunk.length;
+        if (bodyBytes > 0) yield chunk.subarray(0, bodyBytes);
+      }
+      if (remaining !== 0) throw new Error("rewrite: truncated passthrough pack");
+    }
+    options.onProgress?.(`Counting objects: 100% (${idx.count}/${idx.count}), done.\n`);
+  }
+
+  return streamWithDigest(body, log, options, args.onComplete);
+}
+
+// ---------------------------------------------------------------------------
+// Rewrite stream (multi-pack or partial selection)
+// ---------------------------------------------------------------------------
+
+async function* packPayload(
   table: SelectionTable,
   sel: number,
-  state: PackReadState | undefined
-): Promise<void> {
+  state: PackReadState | undefined,
+  signal: AbortSignal
+) {
   const syntheticPayload = table.syntheticPayloads[sel];
   if (syntheticPayload) {
-    await writer.write(syntheticPayload);
-    controller.enqueue(syntheticPayload);
+    yield syntheticPayload;
     return;
   }
 
@@ -74,22 +188,21 @@ async function emitPackPayload(
     );
   }
 
-  const payloadStart = table.offsets[sel] + table.headerLens[sel];
+  let offset = table.offsets[sel] + table.headerLens[sel];
   let bytesLeft = table.payloadLens[sel];
   if (bytesLeft <= 0) return;
 
   if (state.wholePack) {
-    const payload = state.wholePack.subarray(payloadStart, payloadStart + bytesLeft);
-    await writer.write(payload);
-    controller.enqueue(payload);
+    yield state.wholePack.subarray(offset, offset + bytesLeft);
     return;
   }
 
-  let currentOffset = payloadStart;
   while (bytesLeft > 0) {
-    let window = await state.reader.readWindow(currentOffset, bytesLeft);
+    signal.throwIfAborted();
+    let window = await state.reader.readWindow(offset, bytesLeft);
     if (window.length === 0) {
-      window = await state.reader.readRange(currentOffset, Math.min(bytesLeft, 1));
+      signal.throwIfAborted();
+      window = await state.reader.readRange(offset, 1);
     }
     if (window.length === 0) {
       throw new Error(
@@ -97,272 +210,76 @@ async function emitPackPayload(
       );
     }
 
-    await writer.write(window);
-    controller.enqueue(window);
-    currentOffset += window.length;
+    yield window;
+    offset += window.length;
     bytesLeft -= window.length;
   }
 }
-
-// ---------------------------------------------------------------------------
-// Passthrough stream (single pack, all objects selected)
-// ---------------------------------------------------------------------------
-
-export async function passthroughSinglePack(
-  env: Env,
-  snapshotPack: OrderedPackSnapshotEntry,
-  readState: PackReadState,
-  controller: ReadableStreamDefaultController<Uint8Array>,
-  log: Logger,
-  warnedFlags: Set<string>,
-  options?: RewriteOptions
-): Promise<"completed" | "aborted"> {
-  const digestStream = createDigestStream("SHA-1");
-  const writer = digestStream.getWriter();
-
-  if (options?.signal?.aborted) {
-    await writer.abort();
-    return "aborted";
-  }
-
-  const emit = async (chunk: Uint8Array) => {
-    await writer.write(chunk);
-    controller.enqueue(chunk);
-  };
-
-  options?.onProgress?.(`Enumerating objects: ${snapshotPack.idx.count}, from 1 packs\n`);
-
-  if (readState.wholePack) {
-    if (readState.wholePack.length < 20) {
-      throw new Error("rewrite: passthrough pack read failed");
-    }
-    if (options?.signal?.aborted) {
-      await writer.abort();
-      return "aborted";
-    }
-    await emit(readState.wholePack.subarray(0, readState.wholePack.length - 20));
-  } else if (snapshotPack.packBytes <= WHOLE_PACK_MAX_BYTES) {
-    throw new Error("rewrite: missing whole-pack preload for passthrough");
-  } else {
-    countRewriteSubrequest(
-      log,
-      warnedFlags,
-      options,
-      `rewrite-passthrough:${snapshotPack.packKey}`,
-      { op: "r2:get-pack", packKey: snapshotPack.packKey }
-    );
-    await options!.limiter!.run("r2:get-pack", async () => {
-      const packObject = await env.REPO_BUCKET.get(snapshotPack.packKey);
-      if (!packObject?.body) {
-        throw new Error("rewrite: passthrough pack stream unavailable");
-      }
-
-      const reader = packObject.body.getReader();
-      let trailing = new Uint8Array(0);
-      while (true) {
-        if (options?.signal?.aborted) {
-          await reader.cancel();
-          await writer.abort();
-          throw new Error("rewrite: passthrough aborted");
-        }
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value) continue;
-
-        const chunk = new Uint8Array(trailing.length + value.length);
-        chunk.set(trailing, 0);
-        chunk.set(value, trailing.length);
-        if (chunk.length <= 20) {
-          trailing = chunk;
-          continue;
-        }
-
-        const bodyChunk = chunk.subarray(0, chunk.length - 20);
-        trailing = chunk.slice(chunk.length - 20);
-        if (options?.signal?.aborted) {
-          await reader.cancel();
-          await writer.abort();
-          throw new Error("rewrite: passthrough aborted");
-        }
-        await emit(bodyChunk);
-      }
-
-      if (trailing.length < 20) {
-        throw new Error("rewrite: truncated passthrough pack");
-      }
-    });
-  }
-
-  await writer.close();
-  options?.onProgress?.(
-    `Counting objects: 100% (${snapshotPack.idx.count}/${snapshotPack.idx.count}), done.\n`
-  );
-  controller.enqueue(new Uint8Array(await digestStream.digest));
-  return "completed";
-}
-
-export function createPassthroughStream(args: {
-  env: Env;
-  snapshotPack: OrderedPackSnapshotEntry;
-  readState: PackReadState;
-  log: Logger;
-  warnedFlags: Set<string>;
-  options?: RewriteOptions;
-  onComplete?: () => void;
-}): ReadableStream<Uint8Array> {
-  return new ReadableStream<Uint8Array>({
-    async start(controller) {
-      try {
-        const status = await passthroughSinglePack(
-          args.env,
-          args.snapshotPack,
-          args.readState,
-          controller,
-          args.log,
-          args.warnedFlags,
-          args.options
-        );
-        if (status === "aborted") {
-          args.log.debug("rewrite:passthrough-aborted");
-          controller.close();
-          return;
-        }
-        args.onComplete?.();
-        controller.close();
-      } catch (error) {
-        if (
-          isResolveAbortedError(error) ||
-          args.options?.signal?.aborted ||
-          (error instanceof Error && error.message === "rewrite: passthrough aborted")
-        ) {
-          args.log.debug("rewrite:passthrough-aborted");
-          controller.close();
-          return;
-        }
-        args.log.error("rewrite:passthrough-error", { error: String(error) });
-        controller.error(error);
-      }
-    },
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Rewrite stream (multi-pack or partial selection)
-// ---------------------------------------------------------------------------
 
 export function createRewriteStream(
   table: SelectionTable,
   snapshot: OrderedPackSnapshot,
   readStates: Map<number, PackReadState>,
   log: Logger,
-  options?: RewriteOptions,
+  options: RewriteOptions,
   onComplete?: () => void
 ): ReadableStream<Uint8Array> {
-  return new ReadableStream<Uint8Array>({
-    async start(controller) {
-      let writer: WritableStreamDefaultWriter<Uint8Array> | undefined;
-      try {
-        const digestStream = createDigestStream("SHA-1");
-        const digestWriter = digestStream.getWriter();
-        writer = digestWriter;
+  async function* body(signal: AbortSignal) {
+    yield buildPackHeader(table.count);
+    options.onProgress?.(`Enumerating objects: ${table.count}, from ${readStates.size} packs\n`);
 
-        const emit = async (chunk: Uint8Array) => {
-          await digestWriter.write(chunk);
-          controller.enqueue(chunk);
-        };
-
-        await emit(buildPackHeader(table.count));
-        options?.onProgress?.(
-          `Enumerating objects: ${table.count}, from ${readStates.size} packs\n`
+    const progressInterval = Math.max(1, Math.floor(table.count / 10));
+    for (let i = 0; i < table.count; i++) {
+      const sel = table.outputOrder[i];
+      const packSlot = table.packSlots[sel];
+      const readState = readStates.get(packSlot);
+      const headerBytes = buildEntryHeaderBytes(table, sel);
+      if (!readState && !table.syntheticPayloads[sel]) {
+        const pack = snapshot.packs[packSlot];
+        log.error("rewrite:missing-read-state", {
+          sel,
+          packSlot,
+          entryIndex: table.entryIndices[sel],
+          packKey: pack?.packKey,
+          typeCode: table.typeCodes[sel],
+          baseSel: table.baseSlots[sel],
+        });
+        throw new Error(
+          `rewrite: missing read state for ${pack?.packKey}#${table.entryIndices[sel]}`
         );
-
-        const progressInterval = Math.max(1, Math.floor(table.count / 10));
-        let streamed = 0;
-
-        for (let i = 0; i < table.count; i++) {
-          if (options?.signal?.aborted) {
-            log.debug("rewrite:stream-aborted");
-            await digestWriter.abort();
-            controller.close();
-            return;
-          }
-
-          const sel = table.outputOrder[i];
-          const packSlot = table.packSlots[sel];
-          const readState = readStates.get(packSlot);
-          const syntheticPayload = table.syntheticPayloads[sel];
-          const headerBytes = buildEntryHeaderBytes(table, sel);
-          if (!readState && !syntheticPayload) {
-            const pack = snapshot.packs[packSlot];
-            log.error("rewrite:missing-read-state", {
-              sel,
-              packSlot,
-              entryIndex: table.entryIndices[sel],
-              packKey: pack?.packKey,
-              typeCode: table.typeCodes[sel],
-              baseSel: table.baseSlots[sel],
-            });
-            throw new Error(
-              `rewrite: missing read state for ${pack?.packKey}#${table.entryIndices[sel]}`
-            );
-          }
-
-          if (!headerBytes) {
-            const pack = snapshot.packs[packSlot];
-            const svLen = table.sizeVarLens[sel];
-            const typeCode = table.typeCodes[sel];
-            const baseSel = table.baseSlots[sel];
-            const basePackSlot = baseSel >= 0 ? table.packSlots[baseSel] : undefined;
-            const baseEntryIndex = baseSel >= 0 ? table.entryIndices[baseSel] : undefined;
-            log.error("rewrite:invalid-header-state", {
-              sel,
-              packSlot,
-              entryIndex: table.entryIndices[sel],
-              packKey: pack?.packKey,
-              typeCode,
-              sizeVarLen: svLen,
-              hasBaseOidRaw: !!table.baseOidRaw,
-              baseSel,
-              basePackSlot,
-              baseEntryIndex,
-            });
-            throw new Error(
-              `rewrite: invalid header state for ${pack?.packKey}#${table.entryIndices[sel]}`
-            );
-          }
-
-          await emit(headerBytes);
-          await emitPackPayload(controller, writer, table, sel, readState);
-
-          streamed++;
-          if (streamed % progressInterval === 0 || streamed === table.count) {
-            const percent = Math.round((streamed / table.count) * 100);
-            if (streamed === table.count) {
-              options?.onProgress?.(
-                `Counting objects: 100% (${table.count}/${table.count}), done.\n`
-              );
-            } else {
-              options?.onProgress?.(`Counting objects: ${percent}% (${streamed}/${table.count})\r`);
-            }
-          }
-        }
-
-        await digestWriter.close();
-        controller.enqueue(new Uint8Array(await digestStream.digest));
-        onComplete?.();
-        controller.close();
-      } catch (error) {
-        if (isResolveAbortedError(error) || options?.signal?.aborted) {
-          log.debug("rewrite:stream-aborted");
-          try {
-            await writer?.abort();
-          } catch {}
-          controller.close();
-          return;
-        }
-        log.error("rewrite:stream-error", { error: String(error) });
-        controller.error(error);
       }
-    },
-  });
+
+      if (!headerBytes) {
+        const pack = snapshot.packs[packSlot];
+        const baseSel = table.baseSlots[sel];
+        log.error("rewrite:invalid-header-state", {
+          sel,
+          packSlot,
+          entryIndex: table.entryIndices[sel],
+          packKey: pack?.packKey,
+          typeCode: table.typeCodes[sel],
+          sizeVarLen: table.sizeVarLens[sel],
+          baseSel,
+          basePackSlot: baseSel >= 0 ? table.packSlots[baseSel] : undefined,
+          baseEntryIndex: baseSel >= 0 ? table.entryIndices[baseSel] : undefined,
+        });
+        throw new Error(
+          `rewrite: invalid header state for ${pack?.packKey}#${table.entryIndices[sel]}`
+        );
+      }
+
+      yield headerBytes;
+      yield* packPayload(table, sel, readState, signal);
+
+      const streamed = i + 1;
+      if (streamed === table.count) {
+        options.onProgress?.(`Counting objects: 100% (${table.count}/${table.count}), done.\n`);
+      } else if (streamed % progressInterval === 0) {
+        const percent = Math.round((streamed / table.count) * 100);
+        options.onProgress?.(`Counting objects: ${percent}% (${streamed}/${table.count})\r`);
+      }
+    }
+  }
+
+  return streamWithDigest(body, log, options, onComplete);
 }

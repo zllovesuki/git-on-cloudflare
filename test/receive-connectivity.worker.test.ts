@@ -1,330 +1,275 @@
 import { it, expect } from "vitest";
 import { env, exports as workerExports } from "cloudflare:workers";
-import { decodePktLines, pktLine, flushPkt, concatChunks } from "@/worker/git";
-import { postReceivePack, uniqueRepoId, buildPack, zero40 } from "./util/test-helpers";
+import type { CachedObject } from "@/worker/cache";
+import { createGitObject, type GitObjectType } from "@/worker/git/core";
+import { findOidIndex, loadIdxView } from "@/worker/git/object-store/idxView";
+import type { ReceiveCommand } from "@/worker/git/operations/validation";
+import { isPackRefVerified, loadPackRefView } from "@/worker/git/pack/refIndex";
+import { postFetch, readFetchOids, readFetchPack } from "./util/fetch-protocol";
+import {
+  buildPack,
+  buildTreePayload,
+  callStubWithRetry,
+  makeCommit,
+  makeTree,
+  postReceivePack,
+  uniqueRepoId,
+  zero40,
+} from "./util/test-helpers";
 import { setupRepoForTests } from "./util/repoSeed";
-import { bytesToHex } from "@/worker/common/hex";
+import { buildReceiveBody, expectReportStatus } from "./util/streaming-helpers";
 
-it("receive-pack connectivity: rejects commit whose root tree is missing", async () => {
-  const owner = "o";
-  const repo = uniqueRepoId("r-connectivity-missing-tree");
-  const seededRepo = await setupRepoForTests(env, owner, repo);
-  const url = `https://example.com/${owner}/${repo}/git-receive-pack`;
-
-  // Construct a commit that points to a tree OID that is NOT present anywhere on the server
-  const missingTreeOid = "c".repeat(40);
-  const author = `You <you@example.com> 0 +0000`;
-  const committer = author;
-  const msg = "missing tree\n";
-  const commitPayload = new TextEncoder().encode(
-    `tree ${missingTreeOid}\n` + `author ${author}\n` + `committer ${committer}\n\n${msg}`
+async function pushToEmptyRepo(commands: ReceiveCommand[], pack: Uint8Array) {
+  const repo = uniqueRepoId("receive-connectivity");
+  const { doName, cookieHeader } = await setupRepoForTests(env, "o", repo);
+  const url = `https://example.com/o/${repo}`;
+  const response = await postReceivePack(
+    `${url}/git-receive-pack`,
+    buildReceiveBody(commands, pack)
   );
+  const getStub = () => env.REPO_DO.get(env.REPO_DO.idFromName(doName));
+  return { response, getStub, url, cookieHeader, doName };
+}
 
-  // Compute commit oid for assertions (like real git object oid)
-  const commitOid = await (async () => {
-    const head = new TextEncoder().encode(`commit ${commitPayload.byteLength}\0`);
-    const raw = new Uint8Array(head.length + commitPayload.length);
-    raw.set(head, 0);
-    raw.set(commitPayload, head.length);
-    const hash = await crypto.subtle.digest("SHA-1", raw);
-    return bytesToHex(new Uint8Array(hash));
-  })();
-
-  // Create a PACK containing ONLY the commit (missing its root tree)
-  const pack = await buildPack([{ type: "commit", payload: commitPayload }]);
-
-  // Commands section (pkt-lines) followed by flush and then raw pack bytes
-  const cmd = `${zero40()} ${commitOid} refs/heads/main\0 report-status ofs-delta agent=test\n`;
-  const body = concatChunks([pktLine(cmd), flushPkt(), pack]);
-
-  const res = await postReceivePack(url, body);
-  expect(res.status).toBe(200);
-
-  // report-status should contain ng for the ref due to missing-objects
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  const items = decodePktLines(bytes);
-  const lines = items.filter((i) => i.type === "line").map((i: any) => (i.text as string).trim());
-  expect(lines.some((l) => l.startsWith("unpack ok"))).toBe(true);
-  const ng = lines.find((l) => l.startsWith("ng refs/heads/main"));
-  expect(ng && /missing-objects/.test(ng)).toBeTruthy();
-
-  // Verify ref was NOT created
-  const refsRes = await workerExports.default.fetch(
-    `https://example.com/${owner}/${repo}/admin/refs`,
-    { headers: { Cookie: seededRepo.cookieHeader } }
+async function makeTag(targetOid: string, type: GitObjectType, name: string) {
+  const payload = new TextEncoder().encode(
+    `object ${targetOid}\ntype ${type}\ntag ${name}\ntagger You <you@example.com> 0 +0000\n\nmsg\n`
   );
-  expect(refsRes.status).toBe(200);
-  const refs = await refsRes.json<any>();
-  expect(refs.find((r: any) => r.name === "refs/heads/main")).toBeUndefined();
-});
+  const { oid } = await createGitObject("tag", payload);
+  return { oid, payload };
+}
 
-it("receive-pack connectivity: accepts annotated tag pointing to commit with present tree", async () => {
-  const owner = "o";
-  const repo = uniqueRepoId("r-tag-commit-ok");
-  await setupRepoForTests(env, owner, repo);
-  const url = `https://example.com/${owner}/${repo}/git-receive-pack`;
-
-  // Build empty tree and commit
-  const treePayload = new Uint8Array(0);
-  const treeOid = await (async () => {
-    const head = new TextEncoder().encode(`tree ${treePayload.byteLength}\0`);
-    const raw = new Uint8Array(head.length + treePayload.length);
-    raw.set(head, 0);
-    raw.set(treePayload, head.length);
-    const hash = await crypto.subtle.digest("SHA-1", raw);
-    return bytesToHex(new Uint8Array(hash));
-  })();
-  const author = `You <you@example.com> 0 +0000`;
-  const committer = author;
-  const msg = "tag->commit ok\n";
-  const commitPayload = new TextEncoder().encode(
-    `tree ${treeOid}\n` + `author ${author}\n` + `committer ${committer}\n\n${msg}`
+it("rejects the entire multi-ref push when a nested blob is missing", async () => {
+  const validTree = await makeTree();
+  const valid = await makeCommit(validTree.oid, "complete");
+  const subtree = await makeTree(
+    buildTreePayload([{ mode: "100644", name: "lost", oid: "a".repeat(40) }])
   );
-  const commitOid = await (async () => {
-    const head = new TextEncoder().encode(`commit ${commitPayload.byteLength}\0`);
-    const raw = new Uint8Array(head.length + commitPayload.length);
-    raw.set(head, 0);
-    raw.set(commitPayload, head.length);
-    const hash = await crypto.subtle.digest("SHA-1", raw);
-    return bytesToHex(new Uint8Array(hash));
-  })();
-  // Annotated tag pointing to the commit
-  const tagPayload = new TextEncoder().encode(
-    `object ${commitOid}\n` +
-      `type commit\n` +
-      `tag v1\n` +
-      `tagger You <you@example.com> 0 +0000\n\nmsg\n`
-  );
-  const tagOid = await (async () => {
-    const head = new TextEncoder().encode(`tag ${tagPayload.byteLength}\0`);
-    const raw = new Uint8Array(head.length + tagPayload.length);
-    raw.set(head, 0);
-    raw.set(tagPayload, head.length);
-    const hash = await crypto.subtle.digest("SHA-1", raw);
-    return bytesToHex(new Uint8Array(hash));
-  })();
-
+  const root = await makeTree(buildTreePayload([{ mode: "40000", name: "src", oid: subtree.oid }]));
+  const invalid = await makeCommit(root.oid, "incomplete");
   const pack = await buildPack([
-    { type: "tree", payload: treePayload },
-    { type: "commit", payload: commitPayload },
-    { type: "tag", payload: tagPayload },
+    { type: "tree", payload: validTree.payload },
+    { type: "commit", payload: valid.payload },
+    { type: "tree", payload: subtree.payload },
+    { type: "tree", payload: root.payload },
+    { type: "commit", payload: invalid.payload },
   ]);
+  const { response, getStub } = await pushToEmptyRepo(
+    [
+      { oldOid: zero40(), newOid: valid.oid, ref: "refs/heads/main" },
+      { oldOid: zero40(), newOid: invalid.oid, ref: "refs/heads/topic" },
+    ],
+    pack
+  );
 
-  const cmd = `${zero40()} ${tagOid} refs/tags/v1\0 report-status ofs-delta agent=test\n`;
-  const body = concatChunks([pktLine(cmd), flushPkt(), pack]);
-  const res = await postReceivePack(url, body);
-  const lines = decodePktLines(new Uint8Array(await res.arrayBuffer()))
-    .filter((i) => i.type === "line")
-    .map((i: any) => (i.text as string).trim());
-  expect(lines.some((l) => l.startsWith("unpack ok"))).toBe(true);
-  expect(lines).toContain("ok refs/tags/v1");
+  await expectReportStatus(response, [
+    "unpack ok",
+    "ng refs/heads/main atomic push failure",
+    "ng refs/heads/topic missing-objects",
+  ]);
+  expect(await callStubWithRetry(getStub, (stub) => stub.listRefs())).toEqual([]);
+  expect(await callStubWithRetry(getStub, (stub) => stub.getActivePackCatalog())).toEqual([]);
 });
 
-it("receive-pack connectivity: accepts annotated tag pointing to tree present", async () => {
-  const owner = "o";
-  const repo = uniqueRepoId("r-tag-tree-ok");
-  await setupRepoForTests(env, owner, repo);
-  const url = `https://example.com/${owner}/${repo}/git-receive-pack`;
-
-  const treePayload = new Uint8Array(0);
-  const treeOid = await (async () => {
-    const head = new TextEncoder().encode(`tree ${treePayload.byteLength}\0`);
-    const raw = new Uint8Array(head.length + treePayload.length);
-    raw.set(head, 0);
-    raw.set(treePayload, head.length);
-    const hash = await crypto.subtle.digest("SHA-1", raw);
-    return bytesToHex(new Uint8Array(hash));
-  })();
-  const tagPayload = new TextEncoder().encode(
-    `object ${treeOid}\n` +
-      `type tree\n` +
-      `tag v2\n` +
-      `tagger You <you@example.com> 0 +0000\n\nmsg\n`
+it("keeps a branch absent when its commit points to a missing tree", async () => {
+  const commit = await makeCommit("c".repeat(40), "missing tree\n");
+  const pack = await buildPack([{ type: "commit", payload: commit.payload }]);
+  const { response, url, cookieHeader } = await pushToEmptyRepo(
+    [{ oldOid: zero40(), newOid: commit.oid, ref: "refs/heads/main" }],
+    pack
   );
-  const tagOid = await (async () => {
-    const head = new TextEncoder().encode(`tag ${tagPayload.byteLength}\0`);
-    const raw = new Uint8Array(head.length + tagPayload.length);
-    raw.set(head, 0);
-    raw.set(tagPayload, head.length);
-    const hash = await crypto.subtle.digest("SHA-1", raw);
-    return bytesToHex(new Uint8Array(hash));
-  })();
+  await expectReportStatus(response, ["unpack ok", "ng refs/heads/main missing-objects"]);
+
+  const refs = await workerExports.default.fetch(`${url}/admin/refs`, {
+    headers: { Cookie: cookieHeader },
+  });
+  expect(refs.status).toBe(200);
+  expect(await refs.json()).toEqual([]);
+});
+
+it("rejects a merge with an incomplete active parent until the push supplies the missing tree", async () => {
+  const mainTree = await makeTree();
+  const main = await makeCommit(mainTree.oid, "main");
+  const blob = new TextEncoder().encode("from topic");
+  const { oid: blobOid } = await createGitObject("blob", blob);
+  const topicTree = await makeTree(
+    buildTreePayload([{ mode: "100644", name: "file", oid: blobOid }])
+  );
+  const topic = await makeCommit(topicTree.oid, "topic");
+  const ref = "refs/heads/main";
+  // The first push publishes the whole pack. Only main and its tree were
+  // reached, so sharing the same physical pack cannot make topic trustworthy.
+  const initial = await buildPack([
+    { type: "commit", payload: main.payload },
+    { type: "tree", payload: mainTree.payload },
+    { type: "commit", payload: topic.payload },
+  ]);
+  const { response, getStub, url, doName } = await pushToEmptyRepo(
+    [{ ref, oldOid: zero40(), newOid: main.oid }],
+    initial
+  );
+  await expectReportStatus(response, ["unpack ok", `ok ${ref}`]);
+  const catalog = await callStubWithRetry(getStub, (stub) => stub.getActivePackCatalog());
+  const [{ packKey, packBytes }] = catalog;
+  const idx = await loadIdxView(env, packKey, undefined, packBytes);
+  if (!idx) throw new Error("Missing published pack index");
+  const refs = await loadPackRefView(env, packKey, idx);
+  if (refs.type !== "Ready") throw new Error("Missing published graph");
+  expect(isPackRefVerified(refs.view, findOidIndex(idx, main.oid))).toBe(true);
+  expect(isPackRefVerified(refs.view, findOidIndex(idx, topic.oid))).toBe(false);
+
+  const merge = await makeCommit(mainTree.oid, "merge", [main.oid, topic.oid]);
+  const commands = [{ ref, oldOid: main.oid, newOid: merge.oid }];
+  const incomplete = await buildPack([{ type: "commit", payload: merge.payload }]);
+  const pushUrl = `${url}/git-receive-pack`;
+  const rejected = await postReceivePack(pushUrl, buildReceiveBody(commands, incomplete));
+  await expectReportStatus(rejected, ["unpack ok", `ng ${ref} missing-objects`]);
+  expect(await callStubWithRetry(getStub, (stub) => stub.listRefs())).toEqual([
+    { name: ref, oid: main.oid },
+  ]);
+  expect(await callStubWithRetry(getStub, (stub) => stub.getActivePackCatalog())).toEqual(catalog);
+  const previous = await readFetchPack(await postFetch(doName, { wants: [main.oid], done: true }));
+  expect(await readFetchOids(previous.pack)).toEqual([main.oid, mainTree.oid].sort());
+
+  // The active parent now leads back into this push. No older pack has to
+  // be rewritten to accept the repaired graph.
+  const repaired = await buildPack([
+    { type: "commit", payload: merge.payload },
+    { type: "tree", payload: topicTree.payload },
+    { type: "blob", payload: blob },
+  ]);
+  const accepted = await postReceivePack(pushUrl, buildReceiveBody(commands, repaired));
+  await expectReportStatus(accepted, ["unpack ok", `ok ${ref}`]);
+  const current = await readFetchPack(await postFetch(doName, { wants: [merge.oid], done: true }));
+  expect(await readFetchOids(current.pack)).toEqual(
+    [merge.oid, main.oid, mainTree.oid, topic.oid, topicTree.oid, blobOid].sort()
+  );
+});
+
+it("checks the kind on each use of a verified active object", async () => {
+  const tree = await makeTree();
+  const main = await makeCommit(tree.oid, "main");
+  const initial = await buildPack([
+    { type: "tree", payload: tree.payload },
+    { type: "commit", payload: main.payload },
+  ]);
+  const { response, url } = await pushToEmptyRepo(
+    [{ ref: "refs/heads/main", oldOid: zero40(), newOid: main.oid }],
+    initial
+  );
+  await expectReportStatus(response, ["unpack ok", "ok refs/heads/main"]);
+
+  // The same tree is valid in slot zero but cannot also be a parent. An
+  // ordinary file entry cannot point at main's commit, even though it exists.
+  const badParent = await makeCommit(tree.oid, "bad parent", [tree.oid]);
+  const badChild = await makeTree(
+    buildTreePayload([{ mode: "100644", name: "file", oid: main.oid }])
+  );
   const pack = await buildPack([
-    { type: "tree", payload: treePayload },
-    { type: "tag", payload: tagPayload },
+    { type: "commit", payload: badParent.payload },
+    { type: "tree", payload: badChild.payload },
   ]);
-  const cmd = `${zero40()} ${tagOid} refs/tags/v2\0 report-status ofs-delta agent=test\n`;
-  const body = concatChunks([pktLine(cmd), flushPkt(), pack]);
-  const res = await postReceivePack(url, body);
-  const lines = decodePktLines(new Uint8Array(await res.arrayBuffer()))
-    .filter((i) => i.type === "line")
-    .map((i: any) => (i.text as string).trim());
-  expect(lines.some((l) => l.startsWith("unpack ok"))).toBe(true);
-  expect(lines).toContain("ok refs/tags/v2");
+  const body = buildReceiveBody(
+    [
+      { ref: "refs/heads/topic", oldOid: zero40(), newOid: badParent.oid },
+      { ref: "refs/tags/bad", oldOid: zero40(), newOid: badChild.oid },
+    ],
+    pack
+  );
+  const rejected = await postReceivePack(`${url}/git-receive-pack`, body);
+  await expectReportStatus(rejected, [
+    "unpack ok",
+    "ng refs/heads/topic missing-objects",
+    "ng refs/tags/bad missing-objects",
+  ]);
 });
 
-it("receive-pack connectivity: rejects annotated tag pointing to commit with missing tree", async () => {
-  const owner = "o";
-  const repo = uniqueRepoId("r-tag-commit-missing-tree");
-  await setupRepoForTests(env, owner, repo);
-  const url = `https://example.com/${owner}/${repo}/git-receive-pack`;
-  const missingTreeOid = "c".repeat(40);
-  const author = `You <you@example.com> 0 +0000`;
-  const committer = author;
-  const msg = "tag->commit missing tree\n";
-  const commitPayload = new TextEncoder().encode(
-    `tree ${missingTreeOid}\n` + `author ${author}\n` + `committer ${committer}\n\n${msg}`
-  );
-  const commitOid = await (async () => {
-    const head = new TextEncoder().encode(`commit ${commitPayload.byteLength}\0`);
-    const raw = new Uint8Array(head.length + commitPayload.length);
-    raw.set(head, 0);
-    raw.set(commitPayload, head.length);
-    const hash = await crypto.subtle.digest("SHA-1", raw);
-    return bytesToHex(new Uint8Array(hash));
-  })();
-  const tagPayload = new TextEncoder().encode(
-    `object ${commitOid}\n` +
-      `type commit\n` +
-      `tag v3\n` +
-      `tagger You <you@example.com> 0 +0000\n\nmsg\n`
-  );
-  const tagOid = await (async () => {
-    const head = new TextEncoder().encode(`tag ${tagPayload.byteLength}\0`);
-    const raw = new Uint8Array(head.length + tagPayload.length);
-    raw.set(head, 0);
-    raw.set(tagPayload, head.length);
-    const hash = await crypto.subtle.digest("SHA-1", raw);
-    return bytesToHex(new Uint8Array(hash));
-  })();
+it("accepts an annotated tag pointing to a commit with a present tree", async () => {
+  const tree = await makeTree();
+  const commit = await makeCommit(tree.oid, "tagged commit\n");
+  const tag = await makeTag(commit.oid, "commit", "v1");
   const pack = await buildPack([
-    { type: "commit", payload: commitPayload },
-    { type: "tag", payload: tagPayload },
+    { type: "tree", payload: tree.payload },
+    { type: "commit", payload: commit.payload },
+    { type: "tag", payload: tag.payload },
   ]);
-  const cmd = `${zero40()} ${tagOid} refs/tags/v3\0 report-status ofs-delta agent=test\n`;
-  const body = concatChunks([pktLine(cmd), flushPkt(), pack]);
-  const res = await postReceivePack(url, body);
-  const lines = decodePktLines(new Uint8Array(await res.arrayBuffer()))
-    .filter((i) => i.type === "line")
-    .map((i: any) => (i.text as string).trim());
-  expect(lines.some((l) => l.startsWith("unpack ok"))).toBe(true);
-  const ng = lines.find((l) => l.startsWith("ng refs/tags/v3"));
-  expect(ng && /missing-objects/.test(ng)).toBeTruthy();
-});
-
-it("receive-pack connectivity: accepts direct ref to tree present", async () => {
-  const owner = "o";
-  const repo = uniqueRepoId("r-tree-ref-ok");
-  await setupRepoForTests(env, owner, repo);
-  const url = `https://example.com/${owner}/${repo}/git-receive-pack`;
-
-  // Build an empty tree
-  const treePayload = new Uint8Array(0);
-  const treeOid = await (async () => {
-    const head = new TextEncoder().encode(`tree ${treePayload.byteLength}\0`);
-    const raw = new Uint8Array(head.length + treePayload.length);
-    raw.set(head, 0);
-    raw.set(treePayload, head.length);
-    const hash = await crypto.subtle.digest("SHA-1", raw);
-    return bytesToHex(new Uint8Array(hash));
-  })();
-
-  const pack = await buildPack([{ type: "tree", payload: treePayload }]);
-
-  const cmd = `${zero40()} ${treeOid} refs/tags/tree-only\0 report-status ofs-delta agent=test\n`;
-  const body = concatChunks([pktLine(cmd), flushPkt(), pack]);
-  const res = await postReceivePack(url, body);
-  const lines = decodePktLines(new Uint8Array(await res.arrayBuffer()))
-    .filter((i) => i.type === "line")
-    .map((i: any) => (i.text as string).trim());
-  expect(lines.some((l) => l.startsWith("unpack ok"))).toBe(true);
-  expect(lines).toContain("ok refs/tags/tree-only");
-});
-
-it("receive-pack connectivity: accepts direct ref to blob present", async () => {
-  const owner = "o";
-  const repo = uniqueRepoId("r-blob-ref-ok");
-  await setupRepoForTests(env, owner, repo);
-  const url = `https://example.com/${owner}/${repo}/git-receive-pack`;
-
-  const blobPayload = new TextEncoder().encode("hello\n");
-  const blobOid = await (async () => {
-    const head = new TextEncoder().encode(`blob ${blobPayload.byteLength}\0`);
-    const raw = new Uint8Array(head.length + blobPayload.length);
-    raw.set(head, 0);
-    raw.set(blobPayload, head.length);
-    const hash = await crypto.subtle.digest("SHA-1", raw);
-    return bytesToHex(new Uint8Array(hash));
-  })();
-
-  const pack = await buildPack([{ type: "blob", payload: blobPayload }]);
-
-  const cmd = `${zero40()} ${blobOid} refs/tags/blob-only\0 report-status ofs-delta agent=test\n`;
-  const body = concatChunks([pktLine(cmd), flushPkt(), pack]);
-  const res = await postReceivePack(url, body);
-  const lines = decodePktLines(new Uint8Array(await res.arrayBuffer()))
-    .filter((i) => i.type === "line")
-    .map((i: any) => (i.text as string).trim());
-  expect(lines.some((l) => l.startsWith("unpack ok"))).toBe(true);
-  expect(lines).toContain("ok refs/tags/blob-only");
-});
-
-it("receive-pack connectivity: accepts nested tag->tag->tree present", async () => {
-  const owner = "o";
-  const repo = uniqueRepoId("r-nested-tag-tree-ok");
-  await setupRepoForTests(env, owner, repo);
-  const url = `https://example.com/${owner}/${repo}/git-receive-pack`;
-
-  const treePayload = new Uint8Array(0);
-  const treeOid = await (async () => {
-    const head = new TextEncoder().encode(`tree ${treePayload.byteLength}\0`);
-    const raw = new Uint8Array(head.length + treePayload.length);
-    raw.set(head, 0);
-    raw.set(treePayload, head.length);
-    const hash = await crypto.subtle.digest("SHA-1", raw);
-    return bytesToHex(new Uint8Array(hash));
-  })();
-  const tag1Payload = new TextEncoder().encode(
-    `object ${treeOid}\n` +
-      `type tree\n` +
-      `tag v1\n` +
-      `tagger You <you@example.com> 0 +0000\n\nmsg\n`
+  const { response } = await pushToEmptyRepo(
+    [{ oldOid: zero40(), newOid: tag.oid, ref: "refs/tags/v1" }],
+    pack
   );
-  const tag1Oid = await (async () => {
-    const head = new TextEncoder().encode(`tag ${tag1Payload.byteLength}\0`);
-    const raw = new Uint8Array(head.length + tag1Payload.length);
-    raw.set(head, 0);
-    raw.set(tag1Payload, head.length);
-    const hash = await crypto.subtle.digest("SHA-1", raw);
-    return bytesToHex(new Uint8Array(hash));
-  })();
-  const tag2Payload = new TextEncoder().encode(
-    `object ${tag1Oid}\n` +
-      `type tag\n` +
-      `tag v2\n` +
-      `tagger You <you@example.com> 0 +0000\n\nmsg2\n`
-  );
-  const tag2Oid = await (async () => {
-    const head = new TextEncoder().encode(`tag ${tag2Payload.byteLength}\0`);
-    const raw = new Uint8Array(head.length + tag2Payload.length);
-    raw.set(head, 0);
-    raw.set(tag2Payload, head.length);
-    const hash = await crypto.subtle.digest("SHA-1", raw);
-    return bytesToHex(new Uint8Array(hash));
-  })();
+  await expectReportStatus(response, ["unpack ok", "ok refs/tags/v1"]);
+});
 
+it("rejects an annotated tag whose target commit lacks its tree", async () => {
+  const commit = await makeCommit("c".repeat(40), "missing tree\n");
+  const tag = await makeTag(commit.oid, "commit", "v3");
   const pack = await buildPack([
-    { type: "tree", payload: treePayload },
-    { type: "tag", payload: tag1Payload },
-    { type: "tag", payload: tag2Payload },
+    { type: "commit", payload: commit.payload },
+    { type: "tag", payload: tag.payload },
   ]);
+  const { response } = await pushToEmptyRepo(
+    [{ oldOid: zero40(), newOid: tag.oid, ref: "refs/tags/v3" }],
+    pack
+  );
+  await expectReportStatus(response, ["unpack ok", "ng refs/tags/v3 missing-objects"]);
+});
 
-  const cmd = `${zero40()} ${tag2Oid} refs/tags/v2\0 report-status ofs-delta agent=test\n`;
-  const body = concatChunks([pktLine(cmd), flushPkt(), pack]);
-  const res = await postReceivePack(url, body);
-  const lines = decodePktLines(new Uint8Array(await res.arrayBuffer()))
-    .filter((i) => i.type === "line")
-    .map((i: any) => (i.text as string).trim());
-  expect(lines.some((l) => l.startsWith("unpack ok"))).toBe(true);
-  expect(lines).toContain("ok refs/tags/v2");
+async function pushTreeTagChain(depth: number) {
+  const tree = await makeTree();
+  const entries: CachedObject[] = [{ type: "tree", payload: tree.payload }];
+  let target = tree.oid;
+  for (let hop = 1; hop <= depth; hop++) {
+    const tag = await makeTag(target, hop === 1 ? "tree" : "tag", `v${hop}`);
+    entries.push({ type: "tag", payload: tag.payload });
+    target = tag.oid;
+  }
+  const pack = await buildPack(entries);
+  const ref = `refs/tags/v${depth}`;
+  const { response, url } = await pushToEmptyRepo(
+    [{ oldOid: zero40(), newOid: target, ref }],
+    pack
+  );
+  await expectReportStatus(response, ["unpack ok", `ok ${ref}`]);
+  return { target, url };
+}
+
+it.each([1, 2])("accepts a tree through %i annotated tag hops", async (depth) => {
+  await pushTreeTagChain(depth);
+});
+
+it("counts the entire verified active tag chain against the eight-hop limit", async () => {
+  const { target, url } = await pushTreeTagChain(7);
+  const eighth = await makeTag(target, "tag", "v8");
+  const ninth = await makeTag(eighth.oid, "tag", "v9");
+  const pushUrl = `${url}/git-receive-pack`;
+  const accepted = await postReceivePack(
+    pushUrl,
+    buildReceiveBody(
+      [{ ref: "refs/tags/v8", oldOid: zero40(), newOid: eighth.oid }],
+      await buildPack([{ type: "tag", payload: eighth.payload }])
+    )
+  );
+  await expectReportStatus(accepted, ["unpack ok", "ok refs/tags/v8"]);
+  const rejected = await postReceivePack(
+    pushUrl,
+    buildReceiveBody(
+      [{ ref: "refs/tags/v9", oldOid: zero40(), newOid: ninth.oid }],
+      await buildPack([{ type: "tag", payload: ninth.payload }])
+    )
+  );
+  await expectReportStatus(rejected, ["unpack ok", "ng refs/tags/v9 missing-objects"]);
+});
+
+const directTargets: GitObjectType[] = ["tree", "blob"];
+it.each(directTargets)("accepts a lightweight tag pointing directly to a %s", async (type) => {
+  const payload = type === "tree" ? new Uint8Array(0) : new TextEncoder().encode("hello\n");
+  const { oid } = await createGitObject(type, payload);
+  const pack = await buildPack([{ type, payload }]);
+  const ref = `refs/tags/${type}-only`;
+  const { response, getStub } = await pushToEmptyRepo(
+    [{ oldOid: zero40(), newOid: oid, ref }],
+    pack
+  );
+  await expectReportStatus(response, ["unpack ok", `ok ${ref}`]);
+  expect(await callStubWithRetry(getStub, (stub) => stub.listRefs())).toEqual([{ name: ref, oid }]);
 });

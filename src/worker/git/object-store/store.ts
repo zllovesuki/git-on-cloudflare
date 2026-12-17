@@ -1,5 +1,4 @@
-import { parseCommitRefs, parseTagTarget, parseTreeChildOids } from "@/worker/git/core";
-import type { CacheContext, MemoContext } from "@/worker/cache";
+import type { MemoContext } from "@/worker/cache";
 import type { Logger } from "@/worker/common/logger";
 import type { BoundedPackedObjectReadResult, PackedObjectReadResult } from "./types";
 
@@ -212,44 +211,3 @@ export async function readPackedBlobBody(
 }
 
 export { findObject } from "./lookup";
-export async function readObjectRefsBatch(
-  env: Env,
-  repoId: string,
-  oids: string[],
-  cacheCtx?: CacheContext
-): Promise<Map<string, string[]>> {
-  const out = new Map<string, string[]>();
-  for (let index = 0; index < oids.length; index += MAX_SIMULTANEOUS_CONNECTIONS) {
-    const batch = oids.slice(index, index + MAX_SIMULTANEOUS_CONNECTIONS);
-    const objects = await Promise.all(batch.map((oid) => readObject(env, repoId, oid, cacheCtx)));
-
-    for (let batchIndex = 0; batchIndex < batch.length; batchIndex++) {
-      const oid = batch[batchIndex];
-      const obj = objects[batchIndex];
-      if (!obj) {
-        // Omit missing objects so fetch closure can return the partial pack-first
-        // result it actually discovered instead of inventing compatibility reads.
-        continue;
-      }
-      if (obj.type === "commit") {
-        const refs = parseCommitRefs(obj.payload);
-        out.set(
-          oid,
-          [refs.tree, ...refs.parents].filter((value): value is string => !!value)
-        );
-        continue;
-      }
-      if (obj.type === "tree") {
-        out.set(oid, parseTreeChildOids(obj.payload));
-        continue;
-      }
-      if (obj.type === "tag") {
-        const tag = parseTagTarget(obj.payload);
-        out.set(oid, tag?.targetOid ? [tag.targetOid] : []);
-        continue;
-      }
-      out.set(oid, []);
-    }
-  }
-  return out;
-}

@@ -1,15 +1,11 @@
-import type { OrderedPackSnapshot } from "@/worker/git/operations/fetch/types";
-import type { Logger } from "@/worker/common/logger";
-
-import { clonePackHeader, type DuplicateHeaderCache } from "./ownership";
+import { clonePackHeader } from "./ownership";
+import type { SelectionContext } from "./selection";
 import { pruneUnsafeDeadSlotRedirects } from "./selectionCompact";
 import { resolveDeltaBaseFromHeader } from "./selectionResolve";
 import {
   ensurePackReadState,
   readSelectedHeader,
   selectionKey,
-  type PackReadState,
-  type RewriteOptions,
   type SelectionTable,
 } from "./shared";
 
@@ -36,24 +32,17 @@ export function collectRetainedRedirectsNeedingBaseResolution(
 }
 
 export async function resolveRetainedRedirectBase(
-  table: SelectionTable,
-  sel: number,
-  snapshot: OrderedPackSnapshot,
-  readerStates: Map<number, PackReadState>,
-  dedupMap: Map<number, number>,
-  duplicateHeaderCache: DuplicateHeaderCache,
-  secondaryQueue: number[],
-  env: Env,
-  log: Logger,
-  warnedFlags: Set<string>,
-  options?: RewriteOptions
+  selection: SelectionContext,
+  sel: number
 ): Promise<boolean> {
+  const { table, snapshot, readerStates, duplicateHeaders, env, log, warnedFlags, options } =
+    selection;
   if (table.baseSlots[sel] >= 0) return true;
 
   const packSlot = table.packSlots[sel];
   const pack = snapshot.packs[packSlot];
   const cacheKey = selectionKey(packSlot, table.entryIndices[sel]);
-  let header = duplicateHeaderCache.get(cacheKey);
+  let header = duplicateHeaders.get(cacheKey);
 
   if (header === undefined) {
     // The common path already memoized this header before issuing the redirect.
@@ -69,7 +58,7 @@ export async function resolveRetainedRedirectBase(
       options
     );
     header = await readSelectedHeader(readState, table.offsets[sel]);
-    duplicateHeaderCache.set(cacheKey, header ? clonePackHeader(header) : null);
+    duplicateHeaders.set(cacheKey, header ? clonePackHeader(header) : null);
   }
 
   if (!header) {
@@ -88,15 +77,5 @@ export async function resolveRetainedRedirectBase(
   // newly discovered base rows still flow through the normal secondary queue so
   // they get the same header-read and duplicate-owner handling as the primary
   // selection pass.
-  return await resolveDeltaBaseFromHeader(
-    table,
-    sel,
-    snapshot,
-    dedupMap,
-    secondaryQueue,
-    env,
-    log,
-    header,
-    options
-  );
+  return await resolveDeltaBaseFromHeader(selection, sel, header);
 }

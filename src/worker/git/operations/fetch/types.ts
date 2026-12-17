@@ -25,14 +25,6 @@ export type ServeUploadPackPlan = {
   type: "Serve";
   repoId: string;
   snapshot: OrderedPackSnapshot;
-  neededOids: string[];
-  ackOids: string[];
-  signal?: AbortSignal;
+  neededEntries: SelectedPackEntries;
   cacheCtx?: CacheContext;
 };
-
-export type UploadPackPlan =
-  | ServeUploadPackPlan
-  | {
-      type: "RepositoryNotReady";
-    };

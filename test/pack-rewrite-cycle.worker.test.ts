@@ -3,11 +3,48 @@ import { env } from "cloudflare:workers";
 import { concatChunks } from "@/worker/git";
 import { bytesToHex, createLogger } from "@/worker/common";
 import { computeOid } from "@/worker/git/core/objects";
-import { rewritePack } from "@/worker/git/pack/rewrite";
+import { findFirstPackedObjectCandidate } from "@/worker/git/object-store";
+import type { OrderedPackSnapshot, SelectedPackEntries } from "@/worker/git/operations/fetch/types";
+import { rewritePackResult } from "@/worker/git/pack/rewrite";
 import { buildOutputOrder, buildSelection } from "@/worker/git/pack/rewrite/plan";
+import {
+  ensurePackReadState,
+  WHOLE_PACK_MAX_BYTES,
+  type PackReadState,
+} from "@/worker/git/pack/rewrite/shared";
 import type { PackCatalogRow } from "@/worker/do/repo/db/schema";
 import { buildAppendOnlyDelta, buildPack } from "./util/test-helpers";
 import { indexTestPack } from "./util/test-indexer";
+import { makeLimiter, makeTracingLimiter } from "./util/pack-indexer.helpers";
+import { makeIdxView } from "./util/pack-ref-index";
+
+const log = createLogger("error", { service: "test" });
+const rewriteOptions = { limiter: makeLimiter(), countSubrequest: () => {} };
+
+// The fixtures describe logical wants. Resolve their initial positions just
+// once against the same ordered snapshot the production planner would use.
+function selectEntries(snapshot: OrderedPackSnapshot, oids: string[]): SelectedPackEntries {
+  const packSlots = new Uint32Array(oids.length);
+  const entryIndices = new Uint32Array(oids.length);
+  for (let i = 0; i < oids.length; i++) {
+    const candidate = findFirstPackedObjectCandidate(snapshot.packs, oids[i]);
+    if (!candidate) throw new Error(`Missing test object ${oids[i]}`);
+    packSlots[i] = candidate.packSlot;
+    entryIndices[i] = candidate.objectIndex;
+  }
+  return { packSlots, entryIndices, count: oids.length };
+}
+
+function selectFixture(snapshot: OrderedPackSnapshot, oids: string[]) {
+  return buildSelection(
+    env,
+    snapshot,
+    selectEntries(snapshot, oids),
+    log,
+    new Set(),
+    rewriteOptions
+  );
+}
 
 function encodeDeltaVarint(value: number): Uint8Array {
   const out: number[] = [];
@@ -41,6 +78,73 @@ async function readStreamBytes(stream: ReadableStream<Uint8Array>): Promise<Uint
 }
 
 describe("pack rewrite cycles", () => {
+  it("shares the range window budget across many readers and keeps alternating reads local", async () => {
+    // Only the first and last pack prefixes are read. A large logical size
+    // selects the range path without a multi-gigabyte fixture.
+    const prefix = new Uint8Array(128 * 1024);
+    const packBytes = WHOLE_PACK_MAX_BYTES + 1;
+    const states = new Map<number, PackReadState>();
+    const labels: string[] = [];
+    const options = { ...rewriteOptions, limiter: makeTracingLimiter(labels) };
+    const warned = new Set<string>();
+    for (let slot = 0; slot <= 256; slot++) {
+      const packKey = `test/window-${slot}.pack`;
+      if (slot === 0 || slot === 256) await env.REPO_BUCKET.put(packKey, prefix);
+      const idx = makeIdxView({
+        packKey,
+        count: 1,
+        packSize: packBytes,
+        packChecksum: new Uint8Array(20),
+        idxChecksum: new Uint8Array(20),
+      });
+      await ensurePackReadState(
+        env,
+        { packKey, packBytes, idx },
+        slot,
+        states,
+        log,
+        warned,
+        options
+      );
+    }
+    for (const slot of [0, 256, 0, 256]) {
+      const window = await states.get(slot)!.reader.readWindow(0, prefix.length);
+      expect(window.byteLength).toBe(64 * 1024);
+    }
+    expect(labels).toEqual(["r2:get-range", "r2:get-range"]);
+  });
+
+  it("reads the supplied pack position beyond slot 255 without reselecting a duplicate", async () => {
+    const payload = new TextEncoder().encode("selected blob\n");
+    const bytes = await buildPack([{ type: "blob", payload }]);
+    const packKey = `test/rewrite-wide-catalog-${Date.now()}.pack`;
+    await env.REPO_BUCKET.put(packKey, bytes);
+    const { idxView } = await indexTestPack(env, packKey, bytes.byteLength);
+
+    // All preceding positions advertise the same OID, but only the chosen
+    // physical pack is readable. Repeating an OID lookup or truncating the
+    // slot to eight bits would both send the read to the wrong key.
+    const packs = Array.from({ length: 256 }, (_, i) => ({
+      packKey: `test/unselected-${i}.pack`,
+      packBytes: bytes.byteLength,
+      idx: idxView,
+    }));
+    packs.push({ packKey, packBytes: bytes.byteLength, idx: idxView });
+    const needed = {
+      count: 1,
+      packSlots: Uint32Array.of(256),
+      entryIndices: Uint32Array.of(0),
+    };
+    const result = await rewritePackResult(env, { packs }, needed, {
+      ...rewriteOptions,
+      loadNextFallbackPack: async () => {
+        throw new Error("A full object requires no fallback indexes");
+      },
+    });
+    if (result.status !== "ok") throw new Error(result.failure.reason);
+    expect(await readStreamBytes(result.stream)).toEqual(bytes);
+  });
+
   it("skips a cyclic selected REF_DELTA base duplicate and chooses an older alternate", async () => {
     const seedPayload = new TextEncoder().encode("seed\n");
     const aSuffix = new TextEncoder().encode("a\n");
@@ -124,19 +228,8 @@ describe("pack rewrite cycles", () => {
         { packKey: olderKey, packBytes: olderPackBytes.byteLength, idx: olderResolve.idxView },
       ],
     };
-    const rewriteOptions = {
-      limiter: { run: async <T>(_label: string, fn: () => Promise<T>) => await fn() },
-      countSubrequest: () => {},
-    };
-
-    const selection = await buildSelection(
-      env,
-      snapshot,
-      [aOid],
-      createLogger("error", { service: "test" }),
-      new Set(),
-      rewriteOptions
-    );
+    const needed = selectEntries(snapshot, [aOid]);
+    const selection = await buildSelection(env, snapshot, needed, log, new Set(), rewriteOptions);
 
     expect(selection).toBeDefined();
     const table = selection!.table;
@@ -163,9 +256,18 @@ describe("pack rewrite cycles", () => {
     expect(table.baseSlots[bSel]).toBe(aSel);
     expect(buildOutputOrder(table, createLogger("error", { service: "test" }))).toBe(true);
 
-    const stream = await rewritePack(env, snapshot, [aOid], rewriteOptions);
-    expect(stream).toBeDefined();
-    const rewrittenPack = await readStreamBytes(stream!);
+    // Compaction starts from its selected sources. The older copy of A
+    // becomes necessary only when the selected B -> A edge closes a cycle.
+    const sources = { packs: snapshot.packs.slice(0, 2) };
+    let fallbackReads = 0;
+    const result = await rewritePackResult(env, sources, needed, {
+      ...rewriteOptions,
+      loadNextFallbackPack: async () => snapshot.packs[2 + fallbackReads++],
+    });
+    expect(fallbackReads).toBe(1);
+    expect(sources.packs).toHaveLength(2);
+    if (result.status !== "ok") throw new Error(result.failure.reason);
+    const rewrittenPack = await readStreamBytes(result.stream);
 
     const verifyKey = `test/rewrite-ref-cycle-verify-${Date.now()}.pack`;
     await env.REPO_BUCKET.put(verifyKey, rewrittenPack);
@@ -274,19 +376,8 @@ describe("pack rewrite cycles", () => {
         },
       ],
     };
-    const rewriteOptions = {
-      limiter: { run: async <T>(_label: string, fn: () => Promise<T>) => await fn() },
-      countSubrequest: () => {},
-    };
-
-    const selection = await buildSelection(
-      env,
-      snapshot,
-      [aOid, bOid],
-      createLogger("error", { service: "test" }),
-      new Set(),
-      rewriteOptions
-    );
+    const needed = selectEntries(snapshot, [aOid, bOid]);
+    const selection = await buildSelection(env, snapshot, needed, log, new Set(), rewriteOptions);
 
     expect(selection).toBeDefined();
     const table = selection!.table;
@@ -298,9 +389,17 @@ describe("pack rewrite cycles", () => {
     expect(syntheticCount).toBe(1);
     expect(buildOutputOrder(table, createLogger("error", { service: "test" }))).toBe(true);
 
-    const stream = await rewritePack(env, snapshot, [aOid, bOid], rewriteOptions);
-    expect(stream).toBeDefined();
-    const rewrittenPack = await readStreamBytes(stream!);
+    // There is no alternate A. The cycle breaker must still see the older
+    // B loaded while the planner was looking for an alternate A.
+    const sources = { packs: snapshot.packs.slice(0, 2) };
+    const fallbacks = snapshot.packs.slice(2);
+    const result = await rewritePackResult(env, sources, needed, {
+      ...rewriteOptions,
+      loadNextFallbackPack: async () => fallbacks.shift(),
+    });
+    expect(fallbacks).toHaveLength(0);
+    if (result.status !== "ok") throw new Error(result.failure.reason);
+    const rewrittenPack = await readStreamBytes(result.stream);
 
     const verifyKey = `test/rewrite-latent-cycle-verify-${Date.now()}.pack`;
     await env.REPO_BUCKET.put(verifyKey, rewrittenPack);
@@ -359,21 +458,14 @@ describe("pack rewrite cycles", () => {
     };
     const newerResolve = await indexTestPack(env, newerKey, newerPackBytes.byteLength, [olderRow]);
 
-    const selection = await buildSelection(
-      env,
+    const selection = await selectFixture(
       {
         packs: [
           { packKey: newerKey, packBytes: newerPackBytes.byteLength, idx: newerResolve.idxView },
           { packKey: olderKey, packBytes: olderPackBytes.byteLength, idx: olderResolve.idxView },
         ],
       },
-      [expandedOid, baseOid],
-      createLogger("error", { service: "test" }),
-      new Set(),
-      {
-        limiter: { run: async (_label, fn) => await fn() },
-        countSubrequest: () => {},
-      }
+      [expandedOid, baseOid]
     );
 
     expect(selection).toBeDefined();
@@ -406,21 +498,14 @@ describe("pack rewrite cycles", () => {
     const olderResolve = await indexTestPack(env, olderKey, olderPackBytes.byteLength);
     const newerResolve = await indexTestPack(env, newerKey, newerPackBytes.byteLength);
 
-    const selection = await buildSelection(
-      env,
+    const selection = await selectFixture(
       {
         packs: [
           { packKey: olderKey, packBytes: olderPackBytes.byteLength, idx: olderResolve.idxView },
           { packKey: newerKey, packBytes: newerPackBytes.byteLength, idx: newerResolve.idxView },
         ],
       },
-      [baseOid, childOid],
-      createLogger("error", { service: "test" }),
-      new Set(),
-      {
-        limiter: { run: async (_label, fn) => await fn() },
-        countSubrequest: () => {},
-      }
+      [baseOid, childOid]
     );
 
     expect(selection).toBeDefined();
@@ -480,21 +565,14 @@ describe("pack rewrite cycles", () => {
     };
     const newerResolve = await indexTestPack(env, newerKey, newerPackBytes.byteLength, [olderRow]);
 
-    const selection = await buildSelection(
-      env,
+    const selection = await selectFixture(
       {
         packs: [
           { packKey: newerKey, packBytes: newerPackBytes.byteLength, idx: newerResolve.idxView },
           { packKey: olderKey, packBytes: olderPackBytes.byteLength, idx: olderResolve.idxView },
         ],
       },
-      [xOid, yOid],
-      createLogger("error", { service: "test" }),
-      new Set(),
-      {
-        limiter: { run: async (_label, fn) => await fn() },
-        countSubrequest: () => {},
-      }
+      [xOid, yOid]
     );
 
     expect(selection).toBeDefined();
@@ -561,21 +639,14 @@ describe("pack rewrite cycles", () => {
     };
     const olderResolve = await indexTestPack(env, olderKey, olderPackBytes.byteLength, [newerRow]);
 
-    const selection = await buildSelection(
-      env,
+    const selection = await selectFixture(
       {
         packs: [
           { packKey: newerKey, packBytes: newerPackBytes.byteLength, idx: newerResolve.idxView },
           { packKey: olderKey, packBytes: olderPackBytes.byteLength, idx: olderResolve.idxView },
         ],
       },
-      [baseOid, childOid],
-      createLogger("error", { service: "test" }),
-      new Set(),
-      {
-        limiter: { run: async (_label, fn) => await fn() },
-        countSubrequest: () => {},
-      }
+      [baseOid, childOid]
     );
 
     expect(selection).toBeDefined();
@@ -641,18 +712,11 @@ describe("pack rewrite cycles", () => {
     await env.REPO_BUCKET.put(packKey, packBytes);
     const resolve = await indexTestPack(env, packKey, packBytes.byteLength);
 
-    const selection = await buildSelection(
-      env,
+    const selection = await selectFixture(
       {
         packs: [{ packKey, packBytes: packBytes.byteLength, idx: resolve.idxView }],
       },
-      [xOid, childOid],
-      createLogger("error", { service: "test" }),
-      new Set(),
-      {
-        limiter: { run: async (_label, fn) => await fn() },
-        countSubrequest: () => {},
-      }
+      [xOid, childOid]
     );
 
     expect(selection).toBeDefined();
@@ -725,18 +789,11 @@ describe("pack rewrite cycles", () => {
     await env.REPO_BUCKET.put(packKey, packBytes);
     const resolve = await indexTestPack(env, packKey, packBytes.byteLength);
 
-    const selection = await buildSelection(
-      env,
+    const selection = await selectFixture(
       {
         packs: [{ packKey, packBytes: packBytes.byteLength, idx: resolve.idxView }],
       },
-      [childOid],
-      createLogger("error", { service: "test" }),
-      new Set(),
-      {
-        limiter: { run: async (_label, fn) => await fn() },
-        countSubrequest: () => {},
-      }
+      [childOid]
     );
 
     expect(selection).toBeDefined();
@@ -802,18 +859,11 @@ describe("pack rewrite cycles", () => {
     await env.REPO_BUCKET.put(packKey, packBytes);
     const resolve = await indexTestPack(env, packKey, packBytes.byteLength);
 
-    const selection = await buildSelection(
-      env,
+    const selection = await selectFixture(
       {
         packs: [{ packKey, packBytes: packBytes.byteLength, idx: resolve.idxView }],
       },
-      [childOid],
-      createLogger("error", { service: "test" }),
-      new Set(),
-      {
-        limiter: { run: async (_label, fn) => await fn() },
-        countSubrequest: () => {},
-      }
+      [childOid]
     );
 
     expect(selection).toBeDefined();
@@ -868,20 +918,13 @@ describe("pack rewrite cycles", () => {
     await env.REPO_BUCKET.put(packKey, packBytes);
     const resolve = await indexTestPack(env, packKey, packBytes.byteLength);
 
-    const stream = await rewritePack(
-      env,
-      {
-        packs: [{ packKey, packBytes: packBytes.byteLength, idx: resolve.idxView }],
-      },
-      [childOid],
-      {
-        limiter: { run: async (_label, fn) => await fn() },
-        countSubrequest: () => {},
-      }
-    );
-
-    expect(stream).toBeDefined();
-    const rewrittenPack = await readStreamBytes(stream!);
+    const snapshot = {
+      packs: [{ packKey, packBytes: packBytes.byteLength, idx: resolve.idxView }],
+    };
+    const needed = selectEntries(snapshot, [childOid]);
+    const result = await rewritePackResult(env, snapshot, needed, rewriteOptions);
+    if (result.status !== "ok") throw new Error(result.failure.reason);
+    const rewrittenPack = await readStreamBytes(result.stream);
     expect(new TextDecoder().decode(rewrittenPack.subarray(0, 4))).toBe("PACK");
 
     const verifyKey = `test/rewrite-retained-ref-stream-verify-${Date.now()}.pack`;

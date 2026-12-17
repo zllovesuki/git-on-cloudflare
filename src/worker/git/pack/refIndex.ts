@@ -115,21 +115,6 @@ export type PreparedPackRefIndex = {
 
 export type PackRefSnapshotEntry = IndexedPackSource & { refs: PackRefView };
 
-export type PackRefSnapshotLoadResult =
-  | {
-      type: "Ready";
-      packs: PackRefSnapshotEntry[];
-    }
-  | {
-      type: "Missing";
-      packs: Array<{
-        packKey: string;
-        packBytes: number;
-        reason: "missing" | PackRefValidationKind;
-        detail?: string;
-      }>;
-    };
-
 export type PackRefViewLoadResult =
   | {
       type: "Ready";

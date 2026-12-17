@@ -1,33 +1,32 @@
-import { decodePktLines } from "@/worker/git/core";
+import { isValidOid } from "@/worker/common/hex";
 
-/**
- * Parses Git fetch protocol v2 arguments from request body.
- * Extracts wants, haves, and done flag from pkt-line formatted data.
- *
- * @param body - Raw request body in pkt-line format
- * @returns Object containing wants array, haves array, and done flag
- */
-export function parseFetchArgs(body: Uint8Array) {
-  const items = decodePktLines(body);
-  const wantSet = new Set<string>();
-  const haves: string[] = [];
+// The route has already decoded the command section. Only arguments after
+// the delimiter participate in negotiation. Keep the first occurrence order.
+export function parseFetchArgs(args: readonly string[]) {
+  const wants = new Set<string>();
+  const haves = new Set<string>();
   let done = false;
+  let noProgress = false;
+  let ofsDelta = false;
 
-  for (const item of items) {
-    if (item.type === "line" && item.text) {
-      const text = item.text.trimEnd();
-      if (text.startsWith("want ")) {
-        const oid = text.slice(5);
-        if (oid.length >= 40) wantSet.add(oid.substring(0, 40));
-      } else if (text.startsWith("have ")) {
-        const oid = text.slice(5);
-        if (oid.length >= 40) haves.push(oid.substring(0, 40));
-      } else if (text === "done") {
-        done = true;
-      }
+  for (const arg of args) {
+    if (arg.startsWith("want ") || arg.startsWith("have ")) {
+      const oid = arg.slice(5);
+      if (!isValidOid(oid)) return null;
+      const selected = arg.startsWith("want ") ? wants : haves;
+      selected.add(oid.toLowerCase());
+    } else if (arg === "done") {
+      done = true;
+    } else if (arg === "no-progress") {
+      noProgress = true;
+    } else if (arg === "ofs-delta") {
+      ofsDelta = true;
+    } else if (/^(?:shallow|deepen(?:-since|-not|-relative)?|filter)(?: |$)/.test(arg)) {
+      // The common-history walk relies on complete, unfiltered client graphs.
+      // Do not silently assume a shallow boundary has all of its parents.
+      return null;
     }
   }
 
-  const wants = Array.from(wantSet);
-  return { wants, haves, done };
+  return { wants: [...wants], haves: [...haves], done, noProgress, ofsDelta };
 }

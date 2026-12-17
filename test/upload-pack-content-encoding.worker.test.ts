@@ -1,127 +1,50 @@
 import { it, expect } from "vitest";
-import { env, exports as workerExports } from "cloudflare:workers";
-import { pktLine, delimPkt, flushPkt, concatChunks, decodePktLines } from "@/worker/git";
+import { env } from "cloudflare:workers";
+import { gzip } from "@/worker/common";
+import {
+  buildFetchBody,
+  buildLsRefsBody,
+  postUploadPack,
+  readFetchOids,
+  readFetchPack,
+  readUploadPackLines,
+} from "./util/fetch-protocol";
 import { uniqueRepoId, runDOWithRetry } from "./util/test-helpers";
 import { setupRepoForTests } from "./util/repoSeed";
-import { gzip } from "@/worker/common";
-
-function buildFetchBody({
-  wants,
-  haves,
-  done,
-}: {
-  wants: string[];
-  haves?: string[];
-  done?: boolean;
-}) {
-  const chunks: Uint8Array[] = [];
-  chunks.push(pktLine("command=fetch\n"));
-  chunks.push(delimPkt());
-  for (const w of wants) chunks.push(pktLine(`want ${w}\n`));
-  for (const h of haves || []) chunks.push(pktLine(`have ${h}\n`));
-  if (done) chunks.push(pktLine("done\n"));
-  chunks.push(flushPkt());
-  return concatChunks(chunks);
-}
-
-function buildLsRefsBody(args: string[] = []) {
-  const chunks: Uint8Array[] = [];
-  chunks.push(pktLine("command=ls-refs\n"));
-  chunks.push(delimPkt());
-  for (const a of args) chunks.push(pktLine(a + "\n"));
-  chunks.push(flushPkt());
-  return concatChunks(chunks);
-}
 
 it("upload-pack fetch accepts gzip-encoded request bodies", async () => {
-  const owner = "o";
-  const repo = uniqueRepoId("r-gzip-fetch");
-  await setupRepoForTests(env, owner, repo);
-  const repoId = `${owner}/${repo}`;
-  const id = env.REPO_DO.idFromName(repoId);
-  const { commitOid } = await runDOWithRetry(
+  const { doName } = await setupRepoForTests(env, "o", uniqueRepoId("gzip-fetch"));
+  const id = env.REPO_DO.idFromName(doName);
+  const { commitOid, treeOid } = await runDOWithRetry(
     () => env.REPO_DO.get(id),
-    async (instance) => instance.seedMinimalRepo()
+    (instance) => instance.seedMinimalRepo()
   );
-
-  const body = await gzip(buildFetchBody({ wants: [commitOid], done: true }));
-  const url = `https://example.com/${owner}/${repo}/git-upload-pack`;
-  const res = await workerExports.default.fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-git-upload-pack-request",
-      "Content-Encoding": "gzip",
-      "Git-Protocol": "version=2",
-    },
-    body,
-  } as any);
-
-  expect(res.status).toBe(200);
-  expect(res.headers.get("Content-Type") || "").toContain("git-upload-pack-result");
-  const text = new TextDecoder().decode(new Uint8Array(await res.arrayBuffer()));
-  expect(text.includes("packfile\n")).toBe(true);
+  const body = await gzip(buildFetchBody({ wants: [commitOid], done: true, ofsDelta: true }));
+  const response = await postUploadPack(doName, body, "gzip");
+  const { pack } = await readFetchPack(response);
+  expect(await readFetchOids(pack)).toEqual([commitOid, treeOid].sort());
 });
 
 it("upload-pack ls-refs accepts gzip-encoded request bodies", async () => {
-  const owner = "o";
-  const repo = uniqueRepoId("r-gzip-lsrefs");
-  await setupRepoForTests(env, owner, repo);
+  const { doName } = await setupRepoForTests(env, "o", uniqueRepoId("gzip-lsrefs"));
   const body = await gzip(buildLsRefsBody(["ref-prefix refs/heads/"]));
-  const url = `https://example.com/${owner}/${repo}/git-upload-pack`;
-  const res = await workerExports.default.fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-git-upload-pack-request",
-      "Content-Encoding": "gzip",
-      "Git-Protocol": "version=2",
-    },
-    body,
-  } as any);
-
-  expect(res.status).toBe(200);
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  const lines = decodePktLines(bytes)
-    .filter((i) => i.type === "line")
-    .map((i: any) => i.text);
-  expect(lines[0]).toBe("unborn HEAD symref-target:refs/heads/main\n");
+  const response = await postUploadPack(doName, body, "gzip");
+  expect(await readUploadPackLines(response)).toEqual([
+    "unborn HEAD symref-target:refs/heads/main\n",
+  ]);
 });
 
 it("upload-pack rejects unsupported content encodings", async () => {
-  const owner = "o";
-  const repo = uniqueRepoId("r-encoding-unsupported");
-  await setupRepoForTests(env, owner, repo);
-  const body = buildLsRefsBody(["ref-prefix refs/heads/"]);
-  const url = `https://example.com/${owner}/${repo}/git-upload-pack`;
-  const res = await workerExports.default.fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-git-upload-pack-request",
-      "Content-Encoding": "br",
-      "Git-Protocol": "version=2",
-    },
-    body,
-  } as any);
-
-  expect(res.status).toBe(415);
-  expect(await res.text()).toContain("Unsupported Content-Encoding");
+  const { doName } = await setupRepoForTests(env, "o", uniqueRepoId("encoding-unsupported"));
+  const response = await postUploadPack(doName, buildLsRefsBody(), "br");
+  expect(response.status).toBe(415);
+  expect(await response.text()).toBe("Unsupported Content-Encoding: br\n");
 });
 
 it("upload-pack rejects invalid gzip payloads", async () => {
-  const owner = "o";
-  const repo = uniqueRepoId("r-encoding-invalid");
-  await setupRepoForTests(env, owner, repo);
-  const body = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x00]);
-  const url = `https://example.com/${owner}/${repo}/git-upload-pack`;
-  const res = await workerExports.default.fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-git-upload-pack-request",
-      "Content-Encoding": "gzip",
-      "Git-Protocol": "version=2",
-    },
-    body,
-  } as any);
-
-  expect(res.status).toBe(400);
-  expect(await res.text()).toContain("Invalid gzip request body");
+  const { doName } = await setupRepoForTests(env, "o", uniqueRepoId("encoding-invalid"));
+  const body = Uint8Array.of(0x1f, 0x8b, 0x08, 0x00, 0x00);
+  const response = await postUploadPack(doName, body, "gzip");
+  expect(response.status).toBe(400);
+  expect(await response.text()).toBe("Invalid gzip request body\n");
 });

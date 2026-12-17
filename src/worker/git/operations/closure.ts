@@ -13,22 +13,14 @@ export async function findCommonHaves(
   haves: string[],
   cacheCtx?: CacheContext
 ): Promise<string[]> {
-  const limit = 128;
-  const cappedHaves = haves.slice(0, limit);
-  const present = await hasObjectsBatch(env, repoId, cappedHaves, cacheCtx);
-
-  const found: string[] = [];
-  const seen = new Set<string>();
-  for (let index = 0; index < present.length; index++) {
-    const oid = cappedHaves[index]?.toLowerCase();
-    if (!oid || seen.has(oid) || !present[index]) continue;
-    seen.add(oid);
-    found.push(oid);
-  }
+  // parseFetchArgs already normalized and deduplicated this round. A common
+  // base may occur late in the list, especially after a long divergence.
+  const present = await hasObjectsBatch(env, repoId, haves, cacheCtx);
+  const found = haves.filter((_, index) => present[index]);
 
   const log = createLogger(env.LOG_LEVEL, { service: "FindCommonHaves", repoId });
   log.debug("common:haves", {
-    requested: cappedHaves.length,
+    requested: haves.length,
     found: found.length,
   });
   return found;

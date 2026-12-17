@@ -24,6 +24,7 @@ import {
   oid,
   oidFromNumber,
   recordObject,
+  selectedOids,
   treePayload,
 } from "./util/pack-ref-index";
 
@@ -279,6 +280,7 @@ test("sidecar closure walks a wide graph with a cursor queue", async () => {
     packChecksum,
     idxChecksum,
   });
+  assert.strictEqual(built.refIndexBytes, 68 + 5 * objectCount + 4 * (blobCount + 1));
   const parsed = parsePackRefView(packKey, built.bytes, idx);
   assert.strictEqual(parsed.type, "Ready");
   if (parsed.type !== "Ready") return;
@@ -292,11 +294,12 @@ test("sidecar closure walks a wide graph with a cursor queue", async () => {
 
   assert.strictEqual(closure.type, "Ready");
   if (closure.type !== "Ready") return;
-  assert.strictEqual(closure.neededOids.length, objectCount);
-  assert.strictEqual(new Set(closure.neededOids).size, objectCount);
-  assert.isTrue(closure.neededOids.includes(commitOid));
-  assert.isTrue(closure.neededOids.includes(treeOid));
-  assert.isTrue(closure.neededOids.includes(blobOids[blobOids.length - 1]!));
+  const needed = selectedOids([{ packKey, packBytes: packSize, idx }], closure.neededEntries);
+  assert.strictEqual(needed.length, objectCount);
+  assert.strictEqual(new Set(needed).size, objectCount);
+  assert.isTrue(needed.includes(commitOid));
+  assert.isTrue(needed.includes(treeOid));
+  assert.isTrue(needed.includes(blobOids[blobOids.length - 1]!));
 });
 
 test("sidecar closure queues duplicate wants once", async () => {
@@ -321,7 +324,7 @@ test("sidecar closure queues duplicate wants once", async () => {
 
   assert.strictEqual(closure.type, "Ready");
   if (closure.type !== "Ready") return;
-  assert.deepEqual(closure.neededOids, [blobOid]);
+  assert.deepEqual(selectedOids([pack], closure.neededEntries), [blobOid]);
   assert.strictEqual(closure.stats.indexedObjects, 1);
   assert.strictEqual(closure.stats.queued, 1);
   assert.strictEqual(closure.stats.seen, 1);
@@ -371,7 +374,7 @@ test("sidecar closure does not grow the queue for duplicate tree edges", async (
 
   assert.strictEqual(closure.type, "Ready");
   if (closure.type !== "Ready") return;
-  assert.strictEqual(closure.neededOids.length, 3);
+  assert.strictEqual(closure.neededEntries.count, 3);
   assert.strictEqual(closure.stats.queued, 3);
   assert.strictEqual(closure.stats.seen, 3);
   assert.strictEqual(closure.stats.edgeVisits, duplicateEntries + 1);
@@ -423,9 +426,10 @@ test("sidecar closure canonicalizes cross-pack duplicate OIDs by snapshot order"
 
   assert.strictEqual(closure.type, "Ready");
   if (closure.type !== "Ready") return;
-  assert.isTrue(closure.neededOids.includes(duplicateCommitOid));
-  assert.isTrue(closure.neededOids.includes(newerTreeOid));
-  assert.isFalse(closure.neededOids.includes(olderTreeOid));
+  const needed = selectedOids([newerPack, olderPack], closure.neededEntries);
+  assert.isTrue(needed.includes(duplicateCommitOid));
+  assert.isTrue(needed.includes(newerTreeOid));
+  assert.isFalse(needed.includes(olderTreeOid));
   assert.strictEqual(closure.stats.queued, 2);
   assert.strictEqual(closure.stats.needed, 2);
 });
@@ -475,7 +479,8 @@ test("sidecar closure keeps force-push overlap bounded by canonical active objec
 
   assert.strictEqual(closure.type, "Ready");
   if (closure.type !== "Ready") return;
-  assert.deepEqual(new Set(closure.neededOids), new Set([commitOid, treeOid, blobOid]));
+  const needed = selectedOids([newerPack, olderPack], closure.neededEntries);
+  assert.deepEqual(new Set(needed), new Set([commitOid, treeOid, blobOid]));
   assert.strictEqual(closure.stats.indexedObjects, 4);
   assert.strictEqual(closure.stats.queued, 3);
   assert.strictEqual(closure.stats.seen, 3);

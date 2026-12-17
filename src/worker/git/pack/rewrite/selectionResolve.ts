@@ -1,5 +1,5 @@
 import type { OrderedPackSnapshot } from "@/worker/git/operations/fetch/types";
-import type { IdxView, PackedObjectResult } from "@/worker/git/object-store/types";
+import type { PackedObjectResult } from "@/worker/git/object-store/types";
 import type { Logger } from "@/worker/common/logger";
 import type { PackHeaderEx } from "../packMeta";
 
@@ -11,13 +11,8 @@ import {
   findOidRunInIdx,
 } from "@/worker/git/object-store";
 import { materializePackedObjectCandidate } from "@/worker/git/object-store/materialize";
-import {
-  claimCanonicalOwner,
-  clonePackHeader,
-  type DuplicateHeaderCache,
-  type SelectedOidLookup,
-  type SelectionStats,
-} from "./ownership";
+import { claimCanonicalOwner, clonePackHeader } from "./ownership";
+import type { SelectionContext } from "./selection";
 import {
   ensurePackReadState,
   growSelectionTable,
@@ -27,7 +22,6 @@ import {
   selectionKey,
   setSelectionEntryIdentity,
   storeSelectionHeader,
-  type PackReadState,
   type RewriteOptions,
   type SelectionTable,
 } from "./shared";
@@ -41,7 +35,7 @@ const SYNTHETIC_PAYLOAD_TOTAL_MAX_BYTES = 32 * 1024 * 1024;
  * When `redirectTo` is set, `sel` was redirected to another already-selected
  * owner for the same OID. When `supersedeSel` is set, `sel` took ownership
  * back from an older duplicate and that previous owner should be compacted out
- * after all phases complete.
+ * after resolving the physical base graph.
  */
 export type HeaderResolveResult =
   | { ok: true; ofsBaseCanonicalized: boolean; redirectTo?: number; supersedeSel?: number }
@@ -57,46 +51,35 @@ type RefDeltaBaseChoice = {
  * present. Returns the selection slot (new or existing).
  */
 export function addEntry(
-  table: SelectionTable,
-  dedupMap: Map<number, number>,
+  selection: SelectionContext,
   packSlot: number,
-  entryIndex: number,
-  idx: IdxView
+  entryIndex: number
 ): number {
+  const { table, positions, snapshot } = selection;
   const key = selectionKey(packSlot, entryIndex);
-  const existing = dedupMap.get(key);
+  const existing = positions.get(key);
   if (existing !== undefined) return existing;
 
   if (table.count >= table.capacity) growSelectionTable(table);
 
   const sel = table.count++;
-  setSelectionEntryIdentity(table, sel, packSlot, entryIndex, idx);
+  setSelectionEntryIdentity(table, sel, packSlot, entryIndex, snapshot.packs[packSlot].idx);
   table.baseSlots[sel] = -1;
 
-  dedupMap.set(key, sel);
+  positions.set(key, sel);
   return sel;
 }
 
 /**
  * Read the header for a selection slot, store all fields into the table,
  * and immediately resolve any delta base. New bases are pushed to
- * `secondaryQueue` for chase in the next iteration.
+ * `pendingBases` for the next pass.
  */
 export async function readHeaderAndResolveBase(
-  table: SelectionTable,
-  sel: number,
-  snapshot: OrderedPackSnapshot,
-  readerStates: Map<number, PackReadState>,
-  dedupMap: Map<number, number>,
-  oidOwners: SelectedOidLookup,
-  duplicateHeaderCache: DuplicateHeaderCache,
-  stats: SelectionStats,
-  secondaryQueue: number[],
-  env: Env,
-  log: Logger,
-  warnedFlags: Set<string>,
-  options?: RewriteOptions
+  selection: SelectionContext,
+  sel: number
 ): Promise<HeaderResolveResult> {
+  const { table, snapshot, readerStates, env, log, warnedFlags, options } = selection;
   // Skip if already read (entry added as both needed and as a base)
   table.queuedForHeader[sel] = 0;
   if (table.typeCodes[sel] !== 0) return { ok: true, ofsBaseCanonicalized: false };
@@ -119,36 +102,23 @@ export async function readHeaderAndResolveBase(
     log.warn("rewrite:header-read-failed", { packKey: pack.packKey, offset });
     return { ok: false };
   }
-  duplicateHeaderCache.set(
-    selectionKey(packSlot, table.entryIndices[sel]),
-    clonePackHeader(header)
-  );
-
-  if (!storeSelectionHeader(table, sel, offset, table.nextOffsets[sel], header)) {
+  if (!storeSelectionHeader(table, sel, header)) {
     log.warn("rewrite:invalid-payload-length", { packKey: pack.packKey, offset });
     return { ok: false };
   }
-  const resolvedHeader = header;
-
-  let canonicalized = false;
-  const ownership = await claimCanonicalOwner(
-    table,
-    sel,
-    snapshot,
-    readerStates,
-    dedupMap,
-    oidOwners,
-    duplicateHeaderCache,
-    stats,
-    env,
-    log,
-    warnedFlags,
-    options
-  );
+  const ownership = await claimCanonicalOwner(selection, sel);
   if (ownership.kind === "error") {
     return { ok: false };
   }
   if (ownership.kind === "redirect") {
+    // Only a redirected delta can need its skipped base edge repaired later.
+    // Keep that header alive without cloning every entry in a large pack.
+    if (header.type === 6 || header.type === 7) {
+      selection.duplicateHeaders.set(
+        selectionKey(packSlot, table.entryIndices[sel]),
+        clonePackHeader(header)
+      );
+    }
     if (ownership.upgradedOwner) {
       log.debug("rewrite:duplicate-owner-upgraded", {
         fromPackKey: pack.packKey,
@@ -174,10 +144,6 @@ export async function readHeaderAndResolveBase(
       offset,
       previousOwnerSel: ownership.previousOwnerSel,
     });
-    canonicalized = ownership.canonicalized;
-    // The current row stays live after reclaiming ownership, so its delta base
-    // still needs to be resolved below before the row can be streamed.
-    return await resolveDeltaBaseAndFinish(ownership.previousOwnerSel);
   }
   if (ownership.kind === "swapped") {
     log.debug("rewrite:delta-canonicalized-to-full", {
@@ -186,46 +152,23 @@ export async function readHeaderAndResolveBase(
     });
     return { ok: true, ofsBaseCanonicalized: true };
   }
-  canonicalized = ownership.canonicalized;
-
-  return await resolveDeltaBaseAndFinish();
-
-  async function resolveDeltaBaseAndFinish(supersedeSel?: number): Promise<HeaderResolveResult> {
-    if (
-      !(await resolveDeltaBaseFromHeader(
-        table,
-        sel,
-        snapshot,
-        dedupMap,
-        secondaryQueue,
-        env,
-        log,
-        resolvedHeader,
-        options
-      ))
-    ) {
-      return { ok: false };
-    }
-
-    return {
-      ok: true,
-      ofsBaseCanonicalized: canonicalized,
-      supersedeSel,
-    };
+  // Both an unchanged owner and an OFS-pinned takeover need their base wired.
+  if (!(await resolveDeltaBaseFromHeader(selection, sel, header))) {
+    return { ok: false };
   }
+  return {
+    ok: true,
+    ofsBaseCanonicalized: ownership.canonicalized,
+    supersedeSel: ownership.kind === "takeover" ? ownership.previousOwnerSel : undefined,
+  };
 }
 
 export async function resolveDeltaBaseFromHeader(
-  table: SelectionTable,
+  selection: SelectionContext,
   sel: number,
-  snapshot: OrderedPackSnapshot,
-  dedupMap: Map<number, number>,
-  secondaryQueue: number[],
-  env: Env,
-  log: Logger,
-  header: PackHeaderEx,
-  options?: RewriteOptions
+  header: PackHeaderEx
 ): Promise<boolean> {
+  const { table, snapshot, env, log, options } = selection;
   const packSlot = table.packSlots[sel];
   const pack = snapshot.packs[packSlot];
   const offset = table.offsets[sel];
@@ -252,7 +195,7 @@ export async function resolveDeltaBaseFromHeader(
     // OFS_DELTA bases stay pack-local. The source pack's offset ordering is
     // already acyclic; cross-pack canonicalization here can manufacture cycles
     // when a newer duplicate of the same OID is itself stored as a delta.
-    const baseSel = addEntry(table, dedupMap, packSlot, baseIndex, pack.idx);
+    const baseSel = addEntry(selection, packSlot, baseIndex);
     table.ofsPinned[baseSel] = 1;
 
     if (baseSel === sel) {
@@ -275,28 +218,15 @@ export async function resolveDeltaBaseFromHeader(
     table.baseSlots[sel] = baseSel;
     if (table.typeCodes[baseSel] === 0 && !table.queuedForHeader[baseSel]) {
       table.queuedForHeader[baseSel] = 1;
-      secondaryQueue.push(baseSel);
+      selection.pendingBases.push(baseSel);
     }
   }
 
   // --- REF_DELTA: base identified by OID, may be in any pack ----------------
   if (header.type === 7 && header.baseOid) {
-    // Store raw base OID bytes for streaming (avoids hex round-trip later)
     const rawBytes = hexToBytes(header.baseOid);
-    if (!table.baseOidRaw) {
-      table.baseOidRaw = new Uint8Array(table.capacity * 20);
-    }
-    table.baseOidRaw.set(rawBytes, sel * 20);
 
-    const choice = chooseRefDeltaBase(
-      table,
-      sel,
-      snapshot,
-      dedupMap,
-      log,
-      rawBytes,
-      header.baseOid
-    );
+    const choice = await chooseRefDeltaBase(selection, sel, rawBytes, header.baseOid);
     if (choice.baseSel < 0) {
       const reason = choice.candidateCount === 0 ? "missing-ref-base" : "ref-base-cycle-unresolved";
       log.warn(`rewrite:${reason}`, {
@@ -345,7 +275,7 @@ export async function resolveDeltaBaseFromHeader(
     table.baseSlots[sel] = baseSel;
     if (table.typeCodes[baseSel] === 0 && !table.queuedForHeader[baseSel]) {
       table.queuedForHeader[baseSel] = 1;
-      secondaryQueue.push(baseSel);
+      selection.pendingBases.push(baseSel);
     }
   }
 
@@ -547,25 +477,35 @@ async function materializeSelectionAsFullObject(args: MaterializeSelectionArgs):
 /**
  * Choose a REF_DELTA base by scanning duplicate OID runs in snapshot order.
  *
- * The hot path only uses the already-loaded idx views and the partially wired
- * selection table. If a duplicate candidate is already selected, adding
+ * If a duplicate candidate is already selected, adding
  * `sel -> candidateSel` must not make the selected base chain cycle back into
  * `sel`; otherwise the chooser falls through to the next duplicate candidate.
  */
-function chooseRefDeltaBase(
-  table: SelectionTable,
+async function chooseRefDeltaBase(
+  selection: SelectionContext,
   sel: number,
-  snapshot: OrderedPackSnapshot,
-  dedupMap: Map<number, number>,
-  log: Logger,
   rawBytes: Uint8Array,
   baseOid: string
-): RefDeltaBaseChoice {
+): Promise<RefDeltaBaseChoice> {
+  const { table, positions, snapshot, options, log } = selection;
   const currentPackSlot = table.packSlots[sel];
   const currentEntryIndex = table.entryIndices[sel];
   let candidateCount = 0;
 
-  for (let candidatePackSlot = 0; candidatePackSlot < snapshot.packs.length; candidatePackSlot++) {
+  for (let candidatePackSlot = 0; ; candidatePackSlot++) {
+    if (candidatePackSlot === snapshot.packs.length) {
+      // Source positions must stay stable. Extend this rewrite's private
+      // list only after exhausting all loaded, acyclic candidate positions.
+      if (!options.loadNextFallbackPack || options.signal?.aborted) break;
+      const fallback = await options.loadNextFallbackPack();
+      if (!fallback) break;
+      snapshot.packs.push(fallback);
+      log.debug("rewrite:fallback-index-loaded", {
+        packKey: fallback.packKey,
+        packSlot: candidatePackSlot,
+        baseOid,
+      });
+    }
     const candidatePack = snapshot.packs[candidatePackSlot]!;
     const run = findOidRunInIdx(candidatePack.idx, rawBytes);
     if (!run) continue;
@@ -577,7 +517,7 @@ function chooseRefDeltaBase(
       }
 
       const candidateKey = selectionKey(candidatePackSlot, entryIndex);
-      const candidateSel = dedupMap.get(candidateKey);
+      const candidateSel = positions.get(candidateKey);
       if (candidateSel !== undefined) {
         if (candidateSel === sel || selectionDependsOn(table, candidateSel, sel)) {
           log.debug("rewrite:ref-base-candidate-cycle-skipped", {
@@ -592,7 +532,7 @@ function chooseRefDeltaBase(
         return { baseSel: candidateSel, candidateCount };
       }
 
-      const baseSel = addEntry(table, dedupMap, candidatePackSlot, entryIndex, candidatePack.idx);
+      const baseSel = addEntry(selection, candidatePackSlot, entryIndex);
       return { baseSel, candidateCount };
     }
   }

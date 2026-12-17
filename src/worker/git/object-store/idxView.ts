@@ -4,6 +4,7 @@ import type { IdxView } from "./types";
 import { bytesToHex, createLogger, hexToBytes } from "@/worker/common";
 import { packIndexKey } from "@/worker/keys";
 import { countSubrequest, getLimiter } from "@/worker/git/operations/limits";
+import { readR2Bytes } from "@/worker/git/stream";
 import { logOnce } from "./support";
 
 const IDX_VIEW_CACHE_MAX_BYTES = 16 * 1024 * 1024;
@@ -17,28 +18,19 @@ type CachedIdxView = {
 const idxViewCache = new Map<string, CachedIdxView>();
 let idxViewCacheBytes = 0;
 
-function getIdxViewCacheKey(packKey: string, packSize: number): string {
-  // Hinted loads can be wrong if a stale catalog row slips through. Key the
-  // isolate-shared cache by both pack key and pack size so a bad hint can only
-  // waste cache space, not poison the correct entry for later requests.
-  return `${packKey}\0${packSize}`;
-}
-
-function estimateIdxViewBytes(view: IdxView): number {
+export function estimateIdxViewBytes(view: IdxView): number {
   return (
     view.fanout.byteLength +
     view.rawNames.byteLength +
     view.offsets.byteLength +
     view.nextOffsetByIndex.byteLength +
-    view.sortedOffsets.byteLength +
     view.sortedOffsetIndices.byteLength +
     view.packChecksum.byteLength +
     view.idxChecksum.byteLength
   );
 }
 
-function touchIdxViewCache(packKey: string, packSize: number, value: IdxView) {
-  const key = getIdxViewCacheKey(packKey, packSize);
+function touchIdxViewCache(key: string, value: IdxView) {
   const existing = idxViewCache.get(key);
   if (existing) {
     idxViewCache.delete(key);
@@ -95,26 +87,18 @@ function readUint64AsNumber(dv: DataView, pos: number): number {
  * Returns the entry index, or undefined if not found.
  */
 export function findOffsetIndex(view: IdxView, offset: number): number | undefined {
-  const arr = view.sortedOffsets;
+  const { sortedOffsetIndices, offsets } = view;
   let lo = 0;
-  let hi = arr.length - 1;
+  let hi = sortedOffsetIndices.length - 1;
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
-    const v = arr[mid];
-    if (v === offset) return view.sortedOffsetIndices[mid];
-    if (v < offset) lo = mid + 1;
+    const index = sortedOffsetIndices[mid];
+    const position = offsets[index];
+    if (position === offset) return index;
+    if (position < offset) lo = mid + 1;
     else hi = mid - 1;
   }
   return undefined;
-}
-
-/**
- * Get the next pack offset after the given offset (the start of the next entry),
- * or `packSize - 20` for the last entry. Returns undefined if offset is not found.
- */
-export function getNextOffset(view: IdxView, offset: number): number | undefined {
-  const index = findOffsetIndex(view, offset);
-  return index === undefined ? undefined : view.nextOffsetByIndex[index];
 }
 
 export function getNextOffsetByIndex(view: IdxView, index: number): number | undefined {
@@ -140,6 +124,26 @@ export function findOidIndexFromBytes(view: IdxView, needle: Uint8Array, needleS
     else right = mid - 1;
   }
   return -1;
+}
+
+/**
+ * Canonicalize an existing idx hit. A local sidecar edge can name a different
+ * duplicate row than binary search, but the graph must visit their OID once.
+ * Unique entries need only the preceding comparison. A long duplicate run
+ * uses a lower-bound search so repeated references never rescan that run.
+ */
+export function firstOidIndexInRun(view: IdxView, index: number): number {
+  const start = index * 20;
+  if (index === 0 || compareOidAt(view, index - 1, view.rawNames, start) !== 0) return index;
+
+  let left = 0;
+  let right = index - 1;
+  while (left < right) {
+    const mid = (left + right) >>> 1;
+    if (compareOidAt(view, mid, view.rawNames, start) < 0) left = mid + 1;
+    else right = mid;
+  }
+  return left;
 }
 
 export function findOidIndex(view: IdxView, oid: string | Uint8Array): number {
@@ -198,16 +202,14 @@ export function parseIdxView(
     }
   }
 
-  // Build sorted offset arrays for binary-search lookups (replaces Maps,
-  // saving ~24 MB of overhead for 97k entries).
+  // Keep the offsets in OID order. A permutation of the rows also lets us
+  // search in pack order without storing a second copy of each 64-bit offset.
   const sortedOffsetIndices = new Uint32Array(count);
   for (let i = 0; i < count; i++) sortedOffsetIndices[i] = i;
   sortedOffsetIndices.sort((a, b) => offsets[a] - offsets[b]);
 
-  const sortedOffsets = new Float64Array(count);
   const nextOffsetByIndex = new Float64Array(count);
   for (let i = 0; i < count; i++) {
-    sortedOffsets[i] = offsets[sortedOffsetIndices[i]];
     const nextOffset = i + 1 < count ? offsets[sortedOffsetIndices[i + 1]] : packSize - 20;
     nextOffsetByIndex[sortedOffsetIndices[i]] = nextOffset;
   }
@@ -219,7 +221,6 @@ export function parseIdxView(
     rawNames,
     offsets,
     nextOffsetByIndex,
-    sortedOffsets,
     sortedOffsetIndices,
     packSize,
     packChecksum: idxBuf.slice(idxBuf.byteLength - IDX_TRAILER_BYTES, idxBuf.byteLength - 20),
@@ -230,103 +231,52 @@ export function parseIdxView(
 export async function loadIdxView(
   env: Env,
   packKey: string,
-  cacheCtx?: MemoContext,
-  packSizeHint?: number
+  cacheCtx: MemoContext | undefined,
+  packSize: number
 ): Promise<IdxView | undefined> {
-  if (cacheCtx && !cacheCtx.memo) {
-    cacheCtx.memo = {};
-  }
-  const cached =
-    packSizeHint === undefined
-      ? undefined
-      : idxViewCache.get(getIdxViewCacheKey(packKey, packSizeHint));
-  const memoView = cacheCtx?.memo?.idxViews?.get(packKey);
-  if (memoView) {
-    if (packSizeHint === undefined || memoView.packSize === packSizeHint) {
-      return memoView;
-    }
-    if (cached) {
-      // When the request-local memo was populated from a stale size hint, prefer
-      // the size-matched isolate cache entry instead of re-fetching the idx.
-      touchIdxViewCache(packKey, cached.view.packSize, cached.view);
-      if (cacheCtx?.memo) {
-        cacheCtx.memo.idxViews = cacheCtx.memo.idxViews || new Map();
-        cacheCtx.memo.idxViews.set(packKey, cached.view);
-      }
-      return cached.view;
-    }
-    cacheCtx?.memo?.idxViews?.delete(packKey);
-  }
-  const promiseKey =
-    packSizeHint === undefined ? packKey : getIdxViewCacheKey(packKey, packSizeHint);
-  if (cacheCtx?.memo?.idxViewPromises?.has(promiseKey)) {
-    return await cacheCtx.memo.idxViewPromises.get(promiseKey);
-  }
+  if (cacheCtx) cacheCtx.memo ??= {};
+  const memo = cacheCtx?.memo;
+  const memoView = memo?.idxViews?.get(packKey);
+  if (memoView?.packSize === packSize) return memoView;
+  if (memoView) memo?.idxViews?.delete(packKey);
 
-  if (cached) {
-    touchIdxViewCache(packKey, cached.view.packSize, cached.view);
-    if (cacheCtx?.memo) {
-      cacheCtx.memo.idxViews = cacheCtx.memo.idxViews || new Map();
-      cacheCtx.memo.idxViews.set(packKey, cached.view);
-    }
-    return cached.view;
-  }
+  // The last entry ends at packSize - 20. A stale catalog size must never
+  // displace the correct view or join a load for a different size.
+  const key = `${packKey}\0${packSize}`;
+  let view = idxViewCache.get(key)?.view;
+  if (!view) {
+    const pending = memo?.idxViewPromises?.get(key);
+    if (pending) return pending;
 
-  const log = createLogger(env.LOG_LEVEL, { service: "PackedIdxView" });
-  const limiter = getLimiter(cacheCtx);
-  const inflight = (async () => {
-    // Coalesce concurrent cold loads for the same pack inside one request so
-    // membership probes do not multiply the idx/head R2 traffic.
-    const idxObj = await limiter.run("r2:get-pack-idx", async () => {
+    // Keep the connection slot through the body read. Concurrent membership
+    // probes share both the R2 request and the parsed index.
+    const log = createLogger(env.LOG_LEVEL, { service: "PackedIdxView" });
+    const inflight = getLimiter(cacheCtx).run("r2:get-pack-idx", async () => {
       if (!countSubrequest(cacheCtx)) {
         logOnce(cacheCtx, "packed-idx-soft-budget-warned", () => {
-          log.warn("soft-budget-exhausted", {
-            op: "r2:get-pack-idx",
-          });
+          log.warn("soft-budget-exhausted", { op: "r2:get-pack-idx", packKey });
         });
       }
-      return await env.REPO_BUCKET.get(packIndexKey(packKey));
+      const object = await env.REPO_BUCKET.get(packIndexKey(packKey));
+      if (!object) return undefined;
+      return parseIdxView(packKey, await readR2Bytes(object), packSize);
     });
-    if (!idxObj) return undefined;
-
-    let packSize = packSizeHint;
-    if (packSize === undefined) {
-      const packHead = await limiter.run("r2:head-pack", async () => {
-        if (!countSubrequest(cacheCtx)) {
-          logOnce(cacheCtx, "packed-head-soft-budget-warned", () => {
-            log.warn("soft-budget-exhausted", {
-              op: "r2:head-pack",
-            });
-          });
-        }
-        return await env.REPO_BUCKET.head(packKey);
-      });
-      if (!packHead) return undefined;
-      packSize = packHead.size;
+    if (memo) {
+      memo.idxViewPromises ??= new Map();
+      memo.idxViewPromises.set(key, inflight);
     }
-
-    const view = parseIdxView(packKey, new Uint8Array(await idxObj.arrayBuffer()), packSize);
+    try {
+      view = await inflight;
+    } finally {
+      memo?.idxViewPromises?.delete(key);
+    }
     if (!view) return undefined;
-
-    // `nextOffsetByIndex` for the final entry depends on the pack size, so the
-    // isolate cache is keyed by both pack key and pack size. That lets normal
-    // hinted reads reuse idx views across requests without allowing a stale hint
-    // to overwrite the correct entry for the same pack key.
-    touchIdxViewCache(packKey, packSize, view);
-    if (cacheCtx?.memo) {
-      cacheCtx.memo.idxViews = cacheCtx.memo.idxViews || new Map();
-      cacheCtx.memo.idxViews.set(packKey, view);
-    }
-    return view;
-  })();
-
-  if (cacheCtx?.memo) {
-    cacheCtx.memo.idxViewPromises = cacheCtx.memo.idxViewPromises || new Map();
-    cacheCtx.memo.idxViewPromises.set(promiseKey, inflight);
   }
-  try {
-    return await inflight;
-  } finally {
-    cacheCtx?.memo?.idxViewPromises?.delete(promiseKey);
+
+  touchIdxViewCache(key, view);
+  if (memo) {
+    memo.idxViews ??= new Map();
+    memo.idxViews.set(packKey, view);
   }
+  return view;
 }

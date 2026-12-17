@@ -56,7 +56,6 @@ export function makeIdxView(args: {
     rawNames,
     offsets: new Float64Array(args.count),
     nextOffsetByIndex: new Float64Array(args.count),
-    sortedOffsets: new Float64Array(args.count),
     sortedOffsetIndices: new Uint32Array(args.count),
     packSize: args.packSize,
     packChecksum: args.packChecksum,

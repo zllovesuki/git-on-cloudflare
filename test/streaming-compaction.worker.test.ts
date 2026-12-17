@@ -1,25 +1,33 @@
 import { describe, expect, it, vi } from "vitest";
 import { env, exports as workerExports } from "cloudflare:workers";
 import { getRepoStub } from "@/worker/common";
-import { bytesToHex } from "@/worker/common/hex";
-import { encodeGitObject } from "@/worker/git/core/objects";
-import { concatChunks, decodePktLines } from "@/worker/git";
-import { packIndexKey, packRefsKey } from "@/worker/keys";
-import { buildFetchBody } from "./util/fetch-protocol";
+import type { DebugStateSnapshot } from "@/worker/do/repo/debug";
+import type { PreviewCompactionResult } from "@/worker/do/repo/catalog";
+import { computeOid } from "@/worker/git/core/objects";
+import { readObject } from "@/worker/git/object-store";
+import type { CachedObject } from "@/worker/cache";
+import { compactionPackKey, packIndexKey, packRefsKey } from "@/worker/keys";
+import { SubrequestLimiter } from "@/worker/git/operations/limits";
+import { postFetch, readFetchPack, readFetchOids } from "./util/fetch-protocol";
+import { buildReceiveBody, expectReportStatus } from "./util/streaming-helpers";
 import {
   deleteLooseObjectCopies,
+  readRepoCatalogState,
   uniqueRepoId,
+  runAlarmWithRetry,
   runDOWithRetry,
   seedPackedRepoState,
   buildTreePayload,
   buildPack,
+  makeCommit,
+  makeTree,
   buildAppendOnlyDelta,
+  postReceivePack,
+  zero40,
 } from "./util/test-helpers";
 import { setupRepoForTests } from "./util/repoSeed";
 import { seedPackFirstRepo } from "./util/pack-first";
-import { indexTestPack } from "./util/test-indexer";
-import { decodeReportStatus, promoteToStreaming } from "./util/streaming-helpers";
-import { asTypedStorage, type RepoStateSchema } from "@/worker/do/repo/repoState";
+import { COMPACTION_DELETE_PREFIX, type PendingCompactionDelete } from "@/worker/do/repo/repoState";
 import {
   getDb,
   getPackCatalogRow,
@@ -27,7 +35,7 @@ import {
   upsertPackCatalogRow,
 } from "@/worker/do/repo/db";
 import { AUTO_COMPACTION_MAX_SOURCE_OBJECTS } from "@/worker/do/repo/catalog/compaction/plan";
-import { createQueueSendResponse } from "./util/queue";
+import { createQueueSendResponse, runQueueMessage } from "./util/queue";
 import {
   compactOnce,
   deleteSupersededOnce,
@@ -35,251 +43,346 @@ import {
   pushOverflowingStreamingHistory,
 } from "./util/compaction-helpers";
 
-type DebugState = {
-  activePacks?: Array<{ key: string; tier: number; kind: string }>;
-  supersededPacks?: Array<{ key: string; tier: number; kind: string }>;
-  compaction?: { queued?: boolean };
-};
-
-async function getDebugState(
-  owner: string,
-  repo: string,
-  cookieHeader: string
-): Promise<DebugState> {
+async function getDebugState(repoId: string, cookieHeader: string) {
   const response = await workerExports.default.fetch(
-    `https://example.com/${owner}/${repo}/admin/debug-state`,
+    `https://example.com/${repoId}/admin/debug-state`,
     { headers: { Cookie: cookieHeader } }
   );
   expect(response.status).toBe(200);
-  return (await response.json()) as DebugState;
+  return await response.json<DebugStateSnapshot>();
+}
+
+async function pushOverflowingRepo(prefix: string, updates = 4) {
+  const owner = "o";
+  const repo = uniqueRepoId(prefix);
+  const { cookieHeader, doName: repoId } = await setupRepoForTests(env, owner, repo);
+  const seeded = await seedPackFirstRepo(repoId);
+  const pushed = await pushOverflowingStreamingHistory({
+    owner,
+    repo,
+    repoId,
+    startingCommitOid: seeded.nextCommit.oid,
+    updates,
+  });
+  return { repoId, cookieHeader, seeded, pushed };
+}
+
+async function adminCompaction(
+  repoId: string,
+  cookieHeader: string,
+  action: "preview" | "request" | "clear"
+) {
+  return await workerExports.default.fetch(`https://example.com/${repoId}/admin/compact`, {
+    method: action === "clear" ? "DELETE" : "POST",
+    headers: {
+      Cookie: cookieHeader,
+      "Content-Type": "application/json",
+      Origin: "https://example.com",
+    },
+    body:
+      action === "clear"
+        ? undefined
+        : JSON.stringify(action === "request" ? { dryRun: false } : {}),
+  });
+}
+
+async function seedCompactionWindow() {
+  const repoId = uniqueRepoId("compaction-window");
+  const getStub = () => getRepoStub(env, repoId);
+  const packs = [];
+  for (let index = 0; index < 5; index++) {
+    const payload = new TextEncoder().encode(`object ${index}`);
+    const packBytes = await buildPack([{ type: "blob", payload }]);
+    packs.push({ name: `pack-${index}.pack`, packBytes });
+  }
+  const { packKeys } = await seedPackedRepoState({ env, repoId, getStub, packs });
+  expect((await getStub().requestCompaction()).status).toBe("queued");
+  return { repoId, getStub, packKeys };
+}
+
+// The newest non-source pack can encode the same OID as an identity delta.
+// Give its full base a home in a source pack and connect all four commits so
+// a clone exercises every object from the compacted history.
+async function buildSharedBlobHistory() {
+  const sharedPayload = new TextEncoder().encode("shared content\n");
+  const sharedOid = await computeOid("blob", sharedPayload);
+  const sourceOids = [sharedOid];
+  const sourcePacks = [];
+  let tip = "";
+  for (let i = 0; i < 4; i++) {
+    const payload = new TextEncoder().encode(`source content ${i}\n`);
+    const oid = await computeOid("blob", payload);
+    const entries = [{ mode: "100644", name: `file-${i}.txt`, oid }];
+    const objects: CachedObject[] = [{ type: "blob", payload }];
+    if (i === 0) {
+      entries.push({ mode: "100644", name: "shared.txt", oid: sharedOid });
+      objects.unshift({ type: "blob", payload: sharedPayload });
+    }
+    const tree = await makeTree(buildTreePayload(entries));
+    const commit = await makeCommit(tree.oid, `source ${i}\n`, tip ? [tip] : []);
+    objects.push(
+      { type: "tree", payload: tree.payload },
+      { type: "commit", payload: commit.payload }
+    );
+    sourceOids.push(oid, tree.oid, commit.oid);
+    sourcePacks.push({ name: `pack-source-${i}.pack`, packBytes: await buildPack(objects) });
+    tip = commit.oid;
+  }
+  const identityDelta = buildAppendOnlyDelta(sharedPayload, new Uint8Array(0));
+  return { sourcePacks, sourceOids, tip, sharedPayload, sharedOid, identityDelta };
 }
 
 describe("streaming compaction", () => {
-  it("previews and requests real compaction work only after streaming overflow exists", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-compaction-admin");
-    const seededRepo = await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    await promoteToStreaming(owner, repo);
-
-    const sendSpy = vi
+  it("recovers a lost commit reply and retries missed superseded deletion from the alarm", async () => {
+    const { repoId, getStub, packKeys } = await seedCompactionWindow();
+    const doId = getStub().id.toString();
+    const run = SubrequestLimiter.prototype.run;
+    const rpc = vi.spyOn(SubrequestLimiter.prototype, "run").mockImplementation(async function (
+      this: SubrequestLimiter,
+      label,
+      fn
+    ) {
+      const result = await run.call(this, label, fn);
+      if (label === "do:commit-compaction") throw new Error("lost commit reply");
+      return result;
+    });
+    const send = vi
       .spyOn(env.REPO_TASKS_QUEUE, "send")
-      .mockImplementation(async () => createQueueSendResponse());
+      .mockRejectedValueOnce(new Error("queue unavailable"))
+      .mockResolvedValue(createQueueSendResponse());
     try {
-      await pushOverflowingStreamingHistory({
-        owner,
-        repo,
-        repoId,
-        startingCommitOid: seeded.nextCommit.oid,
-        updates: 4,
+      expect(await compactOnce(repoId)).toEqual({ acked: true, retried: false });
+      expect(rpc).toHaveBeenCalledWith("do:resolve-compaction-publication", expect.any(Function));
+      const target = (await getStub().getActivePackCatalog()).find(
+        (pack) => pack.kind === "compact"
+      );
+      if (!target) throw new Error("expected the compacted pack");
+      expect(await collectPackObjects([target.packKey])).toMatchObject([
+        { exists: true, idxExists: true, refsExists: true },
+      ]);
+
+      const cleanupId = await runDOWithRetry(getStub, async (_instance, state) => {
+        const pending = await state.storage.list<PendingCompactionDelete>({
+          prefix: COMPACTION_DELETE_PREFIX,
+        });
+        expect(pending.size).toBe(1);
+        const [key, record] = [...pending][0];
+        expect(record.result.targetPackKey).toBe(target.packKey);
+        expect(record.retryAt).toBeGreaterThan(Date.now());
+        await state.storage.put(key, { ...record, retryAt: Date.now() - 1 });
+        return key.slice(COMPACTION_DELETE_PREFIX.length);
       });
-      sendSpy.mockClear();
-
-      const previewResponse = await workerExports.default.fetch(
-        `https://example.com/${owner}/${repo}/admin/compact`,
-        {
-          method: "POST",
-          headers: {
-            Cookie: seededRepo.cookieHeader,
-            "Content-Type": "application/json",
-            Origin: "https://example.com",
-          },
-          body: JSON.stringify({}),
-        }
-      );
-      expect(previewResponse.status).toBe(200);
-      const previewJson = (await previewResponse.json()) as {
-        action?: string;
-        status?: string;
-        plan?: {
-          sourcePacks?: Array<{ packKey?: string }>;
-          sourceTier?: number;
-          targetTier?: number;
-        };
+      const deletion = {
+        kind: "compaction-delete",
+        doId,
+        cleanupId,
+        packKeys: packKeys.slice(1).reverse(),
       };
-      expect(previewJson.action).toBe("preview");
-      expect(previewJson.status).toBe("ok");
-      expect(previewJson.plan?.sourcePacks?.length).toBe(4);
-      expect(previewJson.plan?.sourceTier).toBe(0);
-      expect(previewJson.plan?.targetTier).toBe(1);
+      expect(await runAlarmWithRetry(getStub)).toBe(true);
+      expect(send).toHaveBeenCalledWith(deletion);
+      expect((await runQueueMessage(deletion)).acked).toBe(true);
+      expect((await runQueueMessage(deletion)).acked).toBe(true);
+      await runDOWithRetry(getStub, async (_instance, state) => {
+        expect((await state.storage.list({ prefix: COMPACTION_DELETE_PREFIX })).size).toBe(0);
+      });
+      expect(await env.REPO_BUCKET.head(target.packKey)).not.toBeNull();
+    } finally {
+      rpc.mockRestore();
+      send.mockRestore();
+    }
+  });
 
-      const requestResponse = await workerExports.default.fetch(
-        `https://example.com/${owner}/${repo}/admin/compact`,
-        {
-          method: "POST",
-          headers: {
-            Cookie: seededRepo.cookieHeader,
-            "Content-Type": "application/json",
-            Origin: "https://example.com",
-          },
-          body: JSON.stringify({ dryRun: false }),
-        }
-      );
-      expect(requestResponse.status).toBe(202);
-      const requestJson = (await requestResponse.json()) as {
-        action?: string;
-        status?: string;
-        shouldEnqueue?: boolean;
-      };
-      expect(requestJson.action).toBe("request");
-      expect(requestJson.status).toBe("queued");
-      expect(requestJson.shouldEnqueue).toBe(true);
-      expect(sendSpy).toHaveBeenCalledWith({
+  it("rejects an expired compaction token before alarm cleanup", async () => {
+    const { getStub } = await seedCompactionWindow();
+    const begin = await getStub().beginCompaction();
+    if (!begin.ok) throw new Error("expected compaction to begin");
+    const token = begin.lease.token;
+    const packKey = compactionPackKey(getStub().id.toString(), token);
+    await runDOWithRetry(getStub, async (_instance, state) => {
+      await state.storage.put("compactLease", { ...begin.lease, expiresAt: Date.now() - 1 });
+    });
+    const result = await getStub().commitCompaction({
+      token,
+      sourcePacks: begin.sourcePacks,
+      targetTier: begin.targetTier,
+      packsetVersion: begin.packsetVersion,
+      stagedPack: { packKey, packBytes: 100, idxBytes: 100, objectCount: 4 },
+    });
+    expect(result).toMatchObject({
+      status: "retry",
+      reason: "lease-mismatch",
+      cleanupAllowed: true,
+    });
+    expect(await getStub().getActivePackCatalog()).toEqual(begin.activeCatalog);
+  });
+
+  it("does not open a non-source index when the chosen packs have no external bases", async () => {
+    const { repoId, getStub, packKeys } = await seedCompactionWindow();
+    // The first seeded pack is newest, outside the four-pack source window.
+    await env.REPO_BUCKET.delete(packIndexKey(packKeys[0]));
+    expect(await compactOnce(repoId)).toEqual({ acked: true, retried: false });
+    expect(await getStub().getActivePackCatalog()).toHaveLength(2);
+  });
+
+  it("loads a skipped base pack on demand for a thin compaction source", async () => {
+    const repoId = uniqueRepoId("compaction-external-base");
+    const getStub = () => getRepoStub(env, repoId);
+    const base = new TextEncoder().encode("base");
+    const baseOid = await computeOid("blob", base);
+    const delta = buildAppendOnlyDelta(base, new TextEncoder().encode("-updated"));
+    const packs = [];
+    for (let i = 0; i < 3; i++) {
+      const packBytes = await buildPack([
+        { type: "blob", payload: new TextEncoder().encode(`value ${i}`) },
+      ]);
+      packs.push({ name: `full-${i}.pack`, packBytes });
+    }
+    packs.push({
+      name: "thin.pack",
+      packBytes: await buildPack([{ type: "ref-delta", baseOid, delta }]),
+    });
+    packs.push({
+      name: "base.pack",
+      packBytes: await buildPack([{ type: "blob", payload: base }]),
+    });
+    const { packKeys } = await seedPackedRepoState({ env, repoId, getStub, packs });
+    await runDOWithRetry(getStub, async (_instance, state) => {
+      const db = getDb(state.storage);
+      const row = await getPackCatalogRow(db, packKeys[4]);
+      if (!row) throw new Error("missing external base");
+      await upsertPackCatalogRow(db, {
+        ...row,
+        objectCount: AUTO_COMPACTION_MAX_SOURCE_OBJECTS + 1,
+      });
+    });
+    expect((await getStub().requestCompaction()).status).toBe("queued");
+    expect(await compactOnce(repoId)).toEqual({ acked: true, retried: false });
+    const target = (await getStub().getActivePackCatalog()).find((pack) => pack.kind === "compact");
+    // The four source objects require one additional base in the rewritten pack.
+    expect(target?.objectCount).toBe(5);
+  });
+
+  it("a blocked rewrite cannot clear a newer packset's compaction request", async () => {
+    const { getStub } = await seedCompactionWindow();
+    const begin = await getStub().beginCompaction();
+    if (!begin.ok) throw new Error("expected compaction to begin");
+    await runDOWithRetry(getStub, async (_instance, state) => {
+      await state.storage.put("packsetVersion", begin.packsetVersion + 1);
+    });
+    expect(await getStub().abortCompaction(begin.lease.token, begin.packsetVersion)).toBe(true);
+    expect((await getStub().previewCompaction()).queued).toBe(true);
+  });
+
+  it("preserves the superseded row when manual deletion fails partway through", async () => {
+    const { repoId, getStub, packKeys } = await seedCompactionWindow();
+    expect((await compactOnce(repoId)).acked).toBe(true);
+    const key = packKeys[1];
+    await runDOWithRetry(getStub, async (instance, state) => {
+      const failure = vi
+        .spyOn(instance.env.REPO_BUCKET, "delete")
+        .mockRejectedValueOnce(new Error("unavailable"));
+      try {
+        expect(await instance.removePack(key)).toMatchObject({
+          removed: false,
+          deletedMetadata: false,
+          deletedPack: false,
+          deletedIndex: true,
+        });
+        expect((await getPackCatalogRow(getDb(state.storage), key))?.state).toBe("superseded");
+      } finally {
+        failure.mockRestore();
+      }
+    });
+    expect((await getStub().removePack(key)).removed).toBe(true);
+  });
+
+  it("previews a compaction window without enqueueing and schedules an explicit request", async () => {
+    const send = vi
+      .spyOn(env.REPO_TASKS_QUEUE, "send")
+      .mockResolvedValue(createQueueSendResponse());
+    try {
+      const { repoId, cookieHeader } = await pushOverflowingRepo("stream-compaction-admin");
+      send.mockClear();
+      const preview = await adminCompaction(repoId, cookieHeader, "preview");
+      expect(preview.status).toBe(200);
+      const body = await preview.json<PreviewCompactionResult>();
+      expect(body).toMatchObject({
+        action: "preview",
+        status: "ok",
+        plan: { sourceTier: 0, targetTier: 1 },
+      });
+      expect(body.plan?.sourcePacks).toHaveLength(4);
+      expect(send).not.toHaveBeenCalled();
+
+      const request = await adminCompaction(repoId, cookieHeader, "request");
+      expect(request.status).toBe(202);
+      expect(await request.json()).toMatchObject({
+        action: "request",
+        status: "queued",
+        shouldEnqueue: true,
+      });
+      expect(send).toHaveBeenCalledWith({
         kind: "compaction",
         doId: env.REPO_DO.idFromName(repoId).toString(),
         repoId,
       });
     } finally {
-      sendSpy.mockRestore();
+      send.mockRestore();
     }
   });
 
-  it("keeps the admin request queued when queue enqueue fails after DO state is recorded", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-compaction-admin-enqueue-failure");
-    const seededRepo = await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    await promoteToStreaming(owner, repo);
-
-    const sendSpy = vi
+  it("keeps the admin request queued when sending the queue message fails", async () => {
+    const send = vi
       .spyOn(env.REPO_TASKS_QUEUE, "send")
-      .mockImplementation(async () => createQueueSendResponse());
+      .mockResolvedValue(createQueueSendResponse());
     try {
-      await pushOverflowingStreamingHistory({
-        owner,
-        repo,
-        repoId,
-        startingCommitOid: seeded.nextCommit.oid,
-        updates: 4,
-      });
-      sendSpy.mockClear();
-      sendSpy.mockRejectedValue(new Error("queue unavailable"));
-
-      const requestResponse = await workerExports.default.fetch(
-        `https://example.com/${owner}/${repo}/admin/compact`,
-        {
-          method: "POST",
-          headers: {
-            Cookie: seededRepo.cookieHeader,
-            "Content-Type": "application/json",
-            Origin: "https://example.com",
-          },
-          body: JSON.stringify({ dryRun: false }),
-        }
+      const { repoId, cookieHeader, seeded } = await pushOverflowingRepo(
+        "stream-compaction-admin-enqueue-failure"
       );
-      expect(requestResponse.status).toBe(202);
-      const requestJson = (await requestResponse.json()) as {
-        action?: string;
-        status?: string;
-        shouldEnqueue?: boolean;
-      };
-      expect(requestJson.action).toBe("request");
-      expect(requestJson.status).toBe("queued");
-      expect(requestJson.shouldEnqueue).toBe(true);
-
-      const stateAfterRequest = await getDebugState(owner, repo, seededRepo.cookieHeader);
-      expect(stateAfterRequest.compaction?.queued).toBe(true);
-      expect(sendSpy).toHaveBeenCalledTimes(1);
+      // Clear the request from the push so this test proves the admin POST recorded its own work.
+      expect((await seeded.getStub().clearCompactionRequest()).cleared).toBe(true);
+      send.mockClear().mockRejectedValue(new Error("queue unavailable"));
+      const request = await adminCompaction(repoId, cookieHeader, "request");
+      expect(request.status).toBe(202);
+      expect(await request.json()).toMatchObject({
+        action: "request",
+        status: "queued",
+        shouldEnqueue: true,
+      });
+      expect((await seeded.getStub().previewCompaction()).queued).toBe(true);
+      expect(send).toHaveBeenCalledTimes(1);
     } finally {
-      sendSpy.mockRestore();
+      send.mockRestore();
     }
   });
 
   it("previews compaction plan even after clearing compactionWantedAt", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-compaction-preview-cleared");
-    const seededRepo = await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    await promoteToStreaming(owner, repo);
-
-    const sendSpy = vi
+    const send = vi
       .spyOn(env.REPO_TASKS_QUEUE, "send")
-      .mockImplementation(async () => createQueueSendResponse());
+      .mockResolvedValue(createQueueSendResponse());
     try {
-      await pushOverflowingStreamingHistory({
-        owner,
-        repo,
-        repoId,
-        startingCommitOid: seeded.nextCommit.oid,
-        updates: 4,
-      });
-      sendSpy.mockClear();
-
-      // Request compaction so compactionWantedAt is set.
-      const requestResponse = await workerExports.default.fetch(
-        `https://example.com/${owner}/${repo}/admin/compact`,
-        {
-          method: "POST",
-          headers: {
-            Cookie: seededRepo.cookieHeader,
-            "Content-Type": "application/json",
-            Origin: "https://example.com",
-          },
-          body: JSON.stringify({ dryRun: false }),
-        }
+      const { repoId, cookieHeader } = await pushOverflowingRepo(
+        "stream-compaction-preview-cleared"
       );
-      expect(requestResponse.status).toBe(202);
-
-      // Clear the recorded request.
-      const clearResponse = await workerExports.default.fetch(
-        `https://example.com/${owner}/${repo}/admin/compact`,
-        {
-          method: "DELETE",
-          headers: { Cookie: seededRepo.cookieHeader, Origin: "https://example.com" },
-        }
-      );
-      expect(clearResponse.status).toBe(200);
-      const clearJson = (await clearResponse.json()) as { cleared?: boolean };
-      expect(clearJson.cleared).toBe(true);
-
-      // Preview should still show the plan with queued: false.
-      const previewResponse = await workerExports.default.fetch(
-        `https://example.com/${owner}/${repo}/admin/compact`,
-        {
-          method: "POST",
-          headers: {
-            Cookie: seededRepo.cookieHeader,
-            "Content-Type": "application/json",
-            Origin: "https://example.com",
-          },
-          body: JSON.stringify({}),
-        }
-      );
-      expect(previewResponse.status).toBe(200);
-      const previewJson = (await previewResponse.json()) as {
-        action?: string;
-        status?: string;
-        queued?: boolean;
-        plan?: { sourcePacks?: unknown[] };
-      };
-      expect(previewJson.action).toBe("preview");
-      expect(previewJson.status).toBe("ok");
-      expect(previewJson.queued).toBe(false);
-      expect(previewJson.plan?.sourcePacks?.length).toBe(4);
+      expect((await adminCompaction(repoId, cookieHeader, "request")).status).toBe(202);
+      const clear = await adminCompaction(repoId, cookieHeader, "clear");
+      expect(clear.status).toBe(200);
+      expect(await clear.json()).toMatchObject({ cleared: true });
+      send.mockClear();
+      const preview = await adminCompaction(repoId, cookieHeader, "preview");
+      expect(preview.status).toBe(200);
+      const body = await preview.json<PreviewCompactionResult>();
+      expect(body).toMatchObject({ action: "preview", status: "ok", queued: false });
+      expect(body.plan?.sourcePacks).toHaveLength(4);
+      expect(send).not.toHaveBeenCalled();
     } finally {
-      sendSpy.mockRestore();
+      send.mockRestore();
     }
   });
 
   it("compacts superseded packs and keeps fetch and raw reads correct without loose objects", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-compaction-run");
-    const seededRepo = await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    const stub = getRepoStub(env, repoId);
-    await promoteToStreaming(owner, repo);
-
-    const pushed = await pushOverflowingStreamingHistory({
-      owner,
-      repo,
-      repoId,
-      startingCommitOid: seeded.nextCommit.oid,
-      updates: 4,
-    });
+    const { repoId, cookieHeader, seeded, pushed } =
+      await pushOverflowingRepo("stream-compaction-run");
 
     await deleteLooseObjectCopies(env, seeded.getStub, [
       ...seeded.objectOids,
@@ -290,42 +393,30 @@ describe("streaming compaction", () => {
     expect(compacted.acked).toBe(true);
     expect(compacted.retried).toBe(false);
 
-    const stateAfterCompaction = await getDebugState(owner, repo, seededRepo.cookieHeader);
-    expect(stateAfterCompaction.compaction?.queued).toBe(false);
-    expect(stateAfterCompaction.activePacks?.some((pack) => pack.kind === "compact")).toBe(true);
-    expect(stateAfterCompaction.supersededPacks?.length).toBe(4);
+    const stateAfterCompaction = await getDebugState(repoId, cookieHeader);
+    expect(stateAfterCompaction.compaction.queued).toBe(false);
+    expect(stateAfterCompaction.activePacks.some((pack) => pack.kind === "compact")).toBe(true);
+    expect(stateAfterCompaction.supersededPacks.length).toBe(4);
 
-    const supersededPackKeys = (stateAfterCompaction.supersededPacks || []).map((pack) => pack.key);
+    const supersededPackKeys = stateAfterCompaction.supersededPacks.map((pack) => pack.key);
     const beforeDelete = await collectPackObjects(supersededPackKeys);
     expect(beforeDelete.every((entry) => entry.exists && entry.idxExists && entry.refsExists)).toBe(
       true
     );
 
     const rawResponse = await workerExports.default.fetch(
-      `https://example.com/${owner}/${repo}/raw?oid=${pushed.objectOids.at(-3)}&name=README.md`
+      `https://example.com/${repoId}/raw?oid=${pushed.objectOids.at(-3)}&name=README.md`
     );
     expect(rawResponse.status).toBe(200);
     expect(await rawResponse.text()).toBe("streaming update 3\n");
 
-    const fetchResponse = await workerExports.default.fetch(
-      `https://example.com/${owner}/${repo}/git-upload-pack`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-git-upload-pack-request",
-          "Git-Protocol": "version=2",
-        },
-        body: buildFetchBody({
-          wants: [pushed.currentCommitOid],
-          haves: [seeded.nextCommit.oid],
-          done: true,
-        }),
-      } as any
-    );
-    expect(fetchResponse.status).toBe(200);
-    expect(
-      decodeReportStatus(new Uint8Array(await fetchResponse.arrayBuffer())).length
-    ).toBeGreaterThan(0);
+    const fetchResponse = await postFetch(repoId, {
+      wants: [pushed.currentCommitOid],
+      haves: [seeded.nextCommit.oid],
+      done: true,
+    });
+    const { pack } = await readFetchPack(fetchResponse);
+    expect(await readFetchOids(pack)).toContain(pushed.currentCommitOid);
 
     const deleted = await deleteSupersededOnce(repoId, supersededPackKeys);
     expect(deleted.acked).toBe(true);
@@ -337,28 +428,84 @@ describe("streaming compaction", () => {
     ).toBe(true);
 
     // The superseded catalog rows remain visible for admin/debug until explicit cleanup.
-    const finalState = await getDebugState(owner, repo, seededRepo.cookieHeader);
-    expect(finalState.supersededPacks?.length).toBe(4);
-
-    void stub;
+    const finalState = await getDebugState(repoId, cookieHeader);
+    expect(finalState.supersededPacks).toHaveLength(4);
   });
 
-  it("skips an oversized base pack when compacting receive-pack overflow", async () => {
+  it("rejects an incomplete merge parent retained by compaction without losing valid history", async () => {
     const owner = "o";
-    const repo = uniqueRepoId("stream-compaction-large-base");
-    const seededRepo = await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    await promoteToStreaming(owner, repo);
+    const repo = uniqueRepoId("compaction-connectivity");
+    const { doName: repoId } = await setupRepoForTests(env, owner, repo);
+    const getStub = () => getRepoStub(env, repoId);
+    const url = `https://example.com/${owner}/${repo}/git-receive-pack`;
+    const ref = "refs/heads/main";
+    const tree = await makeTree();
+    const root = await makeCommit(tree.oid, "root\n");
+    const incomplete = await makeCommit("c".repeat(40), "unreferenced commit with missing tree\n");
+    const initial = await buildPack([
+      { type: "tree", payload: tree.payload },
+      { type: "commit", payload: root.payload },
+      { type: "commit", payload: incomplete.payload },
+    ]);
+    const body = buildReceiveBody([{ oldOid: zero40(), newOid: root.oid, ref }], initial);
+    await expectReportStatus(await postReceivePack(url, body), ["unpack ok", `ok ${ref}`]);
 
-    const pushed = await pushOverflowingStreamingHistory({
+    const { currentCommitOid: tip, objectOids } = await pushOverflowingStreamingHistory({
       owner,
       repo,
       repoId,
-      startingCommitOid: seeded.nextCommit.oid,
+      startingCommitOid: root.oid,
       updates: 4,
     });
+    expect(await compactOnce(repoId)).toEqual({ acked: true, retried: false });
+    const before = await readRepoCatalogState(getStub);
+    const compacted = before.activeCatalog.find((row) => row.kind === "compact");
+    if (!compacted) throw new Error("expected a compacted pack");
+    const supersededKeys = before.catalog
+      .filter((row) => row.state === "superseded")
+      .map((row) => row.packKey);
+    expect(supersededKeys).toHaveLength(4);
+    expect((await deleteSupersededOnce(repoId, supersededKeys)).acked).toBe(true);
 
+    // A missing parent would also be rejected. Prove the incomplete commit
+    // survived in the replacement pack while remaining outside main's history.
+    expect(await readObject(env, repoId, incomplete.oid)).toMatchObject({
+      packKey: compacted.packKey,
+      type: "commit",
+      payload: incomplete.payload,
+    });
+    const history = [root.oid, tree.oid, ...objectOids];
+    const clone = await readFetchPack(await postFetch(repoId, { wants: [tip], done: true }));
+    expect(await readFetchOids(clone.pack)).toEqual([...history].sort());
+
+    async function pushMerge(secondParent: string) {
+      const merge = await makeCommit(tree.oid, "merge\n", [tip, secondParent]);
+      const pack = await buildPack([{ type: "commit", payload: merge.payload }]);
+      const body = buildReceiveBody([{ oldOid: tip, newOid: merge.oid, ref }], pack);
+      return { merge, response: await postReceivePack(url, body) };
+    }
+
+    const rejected = await pushMerge(incomplete.oid);
+    await expectReportStatus(rejected.response, ["unpack ok", `ng ${ref} missing-objects`]);
+    expect(await readRepoCatalogState(getStub)).toEqual(before);
+    expect(await getStub().getHeadAndRefs()).toEqual({
+      head: { target: ref, oid: tip },
+      refs: [{ name: ref, oid: tip }],
+    });
+
+    // Change only the second parent to a complete commit in the same pack.
+    const accepted = await pushMerge(root.oid);
+    await expectReportStatus(accepted.response, ["unpack ok", `ok ${ref}`]);
+    const updated = await readFetchPack(
+      await postFetch(repoId, { wants: [accepted.merge.oid], done: true })
+    );
+    expect(await readFetchOids(updated.pack)).toEqual([...history, accepted.merge.oid].sort());
+  });
+
+  it("skips an oversized base pack when compacting receive-pack overflow", async () => {
+    const { repoId, cookieHeader, seeded, pushed } = await pushOverflowingRepo(
+      "stream-compaction-large-base"
+    );
     const basePackKey = seeded.packKeys[0];
     if (!basePackKey) throw new Error("missing seeded base pack");
     await runDOWithRetry(seeded.getStub, async (_instance, state) => {
@@ -380,37 +527,25 @@ describe("streaming compaction", () => {
     expect(compacted.acked).toBe(true);
     expect(compacted.retried).toBe(false);
 
-    const stateAfterCompaction = await getDebugState(owner, repo, seededRepo.cookieHeader);
-    expect(stateAfterCompaction.compaction?.queued).toBe(false);
-    expect(stateAfterCompaction.activePacks?.some((pack) => pack.key === basePackKey)).toBe(true);
-    expect(stateAfterCompaction.supersededPacks?.some((pack) => pack.key === basePackKey)).toBe(
+    const stateAfterCompaction = await getDebugState(repoId, cookieHeader);
+    expect(stateAfterCompaction.compaction.queued).toBe(false);
+    expect(stateAfterCompaction.activePacks.some((pack) => pack.key === basePackKey)).toBe(true);
+    expect(stateAfterCompaction.supersededPacks.some((pack) => pack.key === basePackKey)).toBe(
       false
     );
-    expect(stateAfterCompaction.supersededPacks?.length).toBe(4);
+    expect(stateAfterCompaction.supersededPacks.length).toBe(4);
 
     const rawResponse = await workerExports.default.fetch(
-      `https://example.com/${owner}/${repo}/raw?oid=${pushed.objectOids.at(-3)}&name=README.md`
+      `https://example.com/${repoId}/raw?oid=${pushed.objectOids.at(-3)}&name=README.md`
     );
     expect(rawResponse.status).toBe(200);
     expect(await rawResponse.text()).toBe("streaming update 3\n");
   });
 
   it("acks and clears queued compaction when every safe window is over budget", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-compaction-blocked-budget");
-    const seededRepo = await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    await promoteToStreaming(owner, repo);
-
-    await pushOverflowingStreamingHistory({
-      owner,
-      repo,
-      repoId,
-      startingCommitOid: seeded.nextCommit.oid,
-      updates: 4,
-    });
-
+    const { repoId, cookieHeader, seeded } = await pushOverflowingRepo(
+      "stream-compaction-blocked-budget"
+    );
     await runDOWithRetry(seeded.getStub, async (_instance, state) => {
       const db = getDb(state.storage);
       const activeRows = await listActivePackCatalog(db);
@@ -427,34 +562,20 @@ describe("streaming compaction", () => {
     expect(compacted.acked).toBe(true);
     expect(compacted.retried).toBe(false);
 
-    const stateAfterCompaction = await getDebugState(owner, repo, seededRepo.cookieHeader);
-    expect(stateAfterCompaction.compaction?.queued).toBe(false);
-    expect(stateAfterCompaction.activePacks?.length).toBe(5);
-    expect(stateAfterCompaction.supersededPacks?.length ?? 0).toBe(0);
+    const stateAfterCompaction = await getDebugState(repoId, cookieHeader);
+    expect(stateAfterCompaction.compaction.queued).toBe(false);
+    expect(stateAfterCompaction.activePacks.length).toBe(5);
+    expect(stateAfterCompaction.supersededPacks).toHaveLength(0);
   });
 
   it("admin remove deletes pack, idx, and ref sidecar for a superseded pack", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-compaction-admin-remove");
-    const seededRepo = await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    await promoteToStreaming(owner, repo);
-
-    await pushOverflowingStreamingHistory({
-      owner,
-      repo,
-      repoId,
-      startingCommitOid: seeded.nextCommit.oid,
-      updates: 4,
-    });
-
+    const { repoId, cookieHeader } = await pushOverflowingRepo("stream-compaction-admin-remove");
     const compacted = await compactOnce(repoId);
     expect(compacted.acked).toBe(true);
     expect(compacted.retried).toBe(false);
 
-    const stateAfterCompaction = await getDebugState(owner, repo, seededRepo.cookieHeader);
-    const supersededPackKey = stateAfterCompaction.supersededPacks?.[0]?.key;
+    const stateAfterCompaction = await getDebugState(repoId, cookieHeader);
+    const supersededPackKey = stateAfterCompaction.supersededPacks[0]?.key;
     if (!supersededPackKey) throw new Error("missing superseded pack");
 
     await expect(env.REPO_BUCKET.head(supersededPackKey)).resolves.toBeTruthy();
@@ -465,231 +586,80 @@ describe("streaming compaction", () => {
     if (!packName) throw new Error("missing pack name");
 
     const deleteResponse = await workerExports.default.fetch(
-      `https://example.com/${owner}/${repo}/admin/pack/${encodeURIComponent(packName)}`,
+      `https://example.com/${repoId}/admin/pack/${encodeURIComponent(packName)}`,
       {
         method: "DELETE",
-        headers: { Cookie: seededRepo.cookieHeader, Origin: "https://example.com" },
+        headers: { Cookie: cookieHeader, Origin: "https://example.com" },
       }
     );
     expect(deleteResponse.status).toBe(200);
-    const deleteJson = (await deleteResponse.json()) as {
-      ok?: boolean;
-      deletedPack?: boolean;
-      deletedIndex?: boolean;
-      deletedRefs?: boolean;
-      deletedMetadata?: boolean;
-      packState?: string;
-    };
-    expect(deleteJson.ok).toBe(true);
-    expect(deleteJson.packState).toBe("superseded");
-    expect(deleteJson.deletedPack).toBe(true);
-    expect(deleteJson.deletedIndex).toBe(true);
-    expect(deleteJson.deletedRefs).toBe(true);
-    expect(deleteJson.deletedMetadata).toBe(true);
-
+    expect(await deleteResponse.json()).toMatchObject({
+      ok: true,
+      packState: "superseded",
+      deletedPack: true,
+      deletedIndex: true,
+      deletedRefs: true,
+      deletedMetadata: true,
+    });
     await expect(env.REPO_BUCKET.head(supersededPackKey)).resolves.toBeNull();
     await expect(env.REPO_BUCKET.head(packIndexKey(supersededPackKey))).resolves.toBeNull();
     await expect(env.REPO_BUCKET.head(packRefsKey(supersededPackKey))).resolves.toBeNull();
   });
 
-  it("returns retry when a receive lease appears before compaction commit", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-compaction-receive-priority");
-    const seededRepo = await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    const getStub = () => env.REPO_DO.get(env.REPO_DO.idFromName(repoId));
-    await promoteToStreaming(owner, repo);
-
-    await pushOverflowingStreamingHistory({
-      owner,
-      repo,
-      repoId,
-      startingCommitOid: seeded.nextCommit.oid,
-      updates: 4,
-    });
-
-    const stub = getStub();
-    const begin = await stub.beginCompaction();
-    expect(begin.ok).toBe(true);
-    if (!begin.ok) {
-      throw new Error("expected compaction to begin");
-    }
-
-    await runDOWithRetry(getStub, async (_instance, state) => {
-      const store = asTypedStorage<RepoStateSchema>(state.storage);
-      const now = Date.now();
-      await store.put("receiveLease", {
-        token: "receive-priority",
-        createdAt: now,
-        expiresAt: now + 60_000,
+  it.each(["receive-active", "packset-changed"])(
+    "returns retry for %s before compaction commit without changing the catalog",
+    async (reason) => {
+      const { getStub } = await seedCompactionWindow();
+      const begin = await getStub().beginCompaction();
+      if (!begin.ok) throw new Error("expected compaction to begin");
+      if (reason === "receive-active") {
+        expect((await getStub().beginReceive()).ok).toBe(true);
+      } else {
+        await runDOWithRetry(getStub, async (_instance, state) => {
+          await state.storage.put("packsetVersion", begin.packsetVersion + 1);
+        });
+      }
+      const before = await readRepoCatalogState(getStub);
+      const token = begin.lease.token;
+      const packKey = compactionPackKey(getStub().id.toString(), token);
+      const result = await getStub().commitCompaction({
+        token,
+        sourcePacks: begin.sourcePacks,
+        targetTier: begin.targetTier,
+        packsetVersion: begin.packsetVersion,
+        stagedPack: { packKey, packBytes: 100, idxBytes: 100, objectCount: 4 },
       });
-    });
-
-    const result = await stub.commitCompaction({
-      token: begin.lease.token,
-      sourcePacks: begin.sourcePacks,
-      targetTier: begin.targetTier,
-      packsetVersion: begin.packsetVersion,
-      stagedPack: {
-        packKey: `${begin.sourcePacks[0]!.packKey}.fake-compaction`,
-        packBytes: begin.sourcePacks[0]!.packBytes,
-        idxBytes: begin.sourcePacks[0]!.idxBytes,
-        objectCount: begin.sourcePacks[0]!.objectCount,
-      },
-    });
-    expect(result.status).toBe("retry");
-    if (result.status === "retry") {
-      expect(result.reason).toBe("receive-active");
+      expect(result).toMatchObject({ status: "retry", reason, cleanupAllowed: true });
+      expect(await readRepoCatalogState(getStub)).toEqual(before);
     }
-
-    const state = await getDebugState(owner, repo, seededRepo.cookieHeader);
-    expect(state.activePacks?.every((pack) => pack.kind !== "compact")).toBe(true);
-  });
-
-  it("returns retry when packsetVersion changes before compaction commit", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-compaction-packset-changed");
-    const seededRepo = await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    const getStub = () => env.REPO_DO.get(env.REPO_DO.idFromName(repoId));
-    await promoteToStreaming(owner, repo);
-
-    await pushOverflowingStreamingHistory({
-      owner,
-      repo,
-      repoId,
-      startingCommitOid: seeded.nextCommit.oid,
-      updates: 4,
-    });
-
-    const stub = getStub();
-    const begin = await stub.beginCompaction();
-    expect(begin.ok).toBe(true);
-    if (!begin.ok) {
-      throw new Error("expected compaction to begin");
-    }
-
-    // Bump the packset version behind the compaction lease's back.
-    await runDOWithRetry(getStub, async (_instance, state) => {
-      const store = asTypedStorage<RepoStateSchema>(state.storage);
-      const current = (await store.get("packsetVersion")) || 0;
-      await store.put("packsetVersion", current + 1);
-    });
-
-    const result = await stub.commitCompaction({
-      token: begin.lease.token,
-      sourcePacks: begin.sourcePacks,
-      targetTier: begin.targetTier,
-      packsetVersion: begin.packsetVersion,
-      stagedPack: {
-        packKey: `${begin.sourcePacks[0]!.packKey}.fake-compaction`,
-        packBytes: begin.sourcePacks[0]!.packBytes,
-        idxBytes: begin.sourcePacks[0]!.idxBytes,
-        objectCount: begin.sourcePacks[0]!.objectCount,
-      },
-    });
-    expect(result.status).toBe("retry");
-    if (result.status === "retry") {
-      expect(result.reason).toBe("packset-changed");
-    }
-
-    const state = await getDebugState(owner, repo, seededRepo.cookieHeader);
-    expect(state.activePacks?.every((pack) => pack.kind !== "compact")).toBe(true);
-  });
+  );
 
   it("compacts successfully when a non-source pack contains a duplicate identity REF_DELTA", async () => {
-    // Regression test for the compaction self-referential delta bug.
-    //
-    // When the active catalog snapshot is newest-first and a newer non-source
-    // pack contains a REF_DELTA whose resolved OID equals its baseOid (an
-    // identity delta), resolveOrderedEntryByOid picks that entry for a needed
-    // OID and the base chase loops back to the same entry, creating a cycle
-    // that the topology sort cannot order.
-    //
-    // The fix reorders the compaction snapshot so source packs are searched
-    // first, ensuring the authoritative full-object entry is selected.
-
-    const owner = "o";
-    const repo = uniqueRepoId("stream-compaction-self-ref");
-    const seededRepo = await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const id = env.REPO_DO.idFromName(repoId);
-    const getStub = () => env.REPO_DO.get(id);
-
-    const author = "You <you@example.com> 0 +0000";
-
-    // Shared blob that will appear in both a source pack and the newer
-    // non-source pack as an identity REF_DELTA.
-    const sharedBlobPayload = new TextEncoder().encode("shared content\n");
-    const sharedBlob = await encodeGitObject("blob", sharedBlobPayload);
-
-    // Build 4 source packs (oldest) with distinct commits, one containing the
-    // shared blob. Each pack needs at least one unique object so the OID sets
-    // differ and compaction has real work to do.
-    const sourcePacks: Array<{ name: string; packBytes: Uint8Array }> = [];
-    let parentOid: string | undefined;
-    const allObjectOids: string[] = [];
-
-    for (let i = 0; i < 4; i++) {
-      const blobPayload = new TextEncoder().encode(`source content ${i}\n`);
-      const blob = await encodeGitObject("blob", blobPayload);
-
-      // Include the shared blob in the first source pack so it is a needed OID.
-      const treeEntries = [{ mode: "100644" as const, name: `file-${i}.txt`, oid: blob.oid }];
-      if (i === 0) {
-        treeEntries.push({ mode: "100644" as const, name: "shared.txt", oid: sharedBlob.oid });
-      }
-      const treePayload = buildTreePayload(treeEntries);
-      const tree = await encodeGitObject("tree", treePayload);
-
-      const commitText =
-        `tree ${tree.oid}\n` +
-        (parentOid ? `parent ${parentOid}\n` : "") +
-        `author ${author}\ncommitter ${author}\n\nsource ${i}\n`;
-      const commit = await encodeGitObject("commit", new TextEncoder().encode(commitText));
-      parentOid = commit.oid;
-
-      const objects: Array<{ type: "blob" | "tree" | "commit"; payload: Uint8Array }> = [
-        { type: "blob", payload: blobPayload },
-        { type: "tree", payload: treePayload },
-        { type: "commit", payload: new TextEncoder().encode(commitText) },
-      ];
-      if (i === 0) {
-        objects.unshift({ type: "blob", payload: sharedBlobPayload });
-      }
-
-      sourcePacks.push({ name: `pack-source-${i}.pack`, packBytes: await buildPack(objects) });
-      allObjectOids.push(blob.oid, tree.oid, commit.oid);
-      if (i === 0) allObjectOids.push(sharedBlob.oid);
-    }
-
-    // Build the newest pack with an identity REF_DELTA for the shared blob.
-    // The delta copies the entire base content, so the resolved OID equals
-    // the base OID — exactly the scenario that triggers the self-loop.
-    const identityDelta = buildAppendOnlyDelta(sharedBlobPayload, new Uint8Array(0));
-    const newestPackBytes = await buildPack([
-      { type: "ref-delta", baseOid: sharedBlob.oid, delta: identityDelta },
+    const { cookieHeader, doName: repoId } = await setupRepoForTests(
+      env,
+      "o",
+      uniqueRepoId("stream-compaction-self-ref")
+    );
+    const getStub = () => getRepoStub(env, repoId);
+    const { sourcePacks, tip, sharedOid, identityDelta } = await buildSharedBlobHistory();
+    // An identity delta resolves to its own base OID. Selecting this duplicate
+    // before the full base would create a cycle during compaction.
+    const packBytes = await buildPack([
+      { type: "ref-delta", baseOid: sharedOid, delta: identityDelta },
     ]);
-    const newestPack = { name: "pack-newest-dup.pack", packBytes: newestPackBytes };
-
-    // seedPackedRepoState expects packs newest-first; it indexes oldest-first
-    // internally so the REF_DELTA base in the source packs is available.
-    const lastCommitOid = parentOid!;
     await seedPackedRepoState({
       env,
       repoId,
       getStub,
-      packs: [newestPack, ...sourcePacks],
-      refs: [{ name: "refs/heads/main", oid: lastCommitOid }],
-      head: { target: "refs/heads/main", oid: lastCommitOid },
+      packs: [{ name: "pack-newest-dup.pack", packBytes }, ...sourcePacks],
+      refs: [{ name: "refs/heads/main", oid: tip }],
+      head: { target: "refs/heads/main", oid: tip },
     });
 
     // Verify compaction plan selects the 4 source packs (oldest tier-0).
-    const preState = await getDebugState(owner, repo, seededRepo.cookieHeader);
-    expect(preState.activePacks?.length).toBe(5);
-    expect(preState.activePacks?.filter((p) => p.tier === 0).length).toBe(5);
+    const preState = await getDebugState(repoId, cookieHeader);
+    expect(preState.activePacks.length).toBe(5);
+    expect(preState.activePacks.filter((p) => p.tier === 0).length).toBe(5);
 
     // Request and run compaction.
     const stub = getStub();
@@ -701,120 +671,39 @@ describe("streaming compaction", () => {
     expect(result.retried).toBe(false);
 
     // Verify post-compaction state: one compacted pack, 4 source packs superseded.
-    const postState = await getDebugState(owner, repo, seededRepo.cookieHeader);
-    expect(postState.activePacks?.some((p) => p.kind === "compact")).toBe(true);
-    expect(postState.supersededPacks?.length).toBe(4);
-    expect(postState.compaction?.queued).toBe(false);
+    const postState = await getDebugState(repoId, cookieHeader);
+    expect(postState.activePacks.some((p) => p.kind === "compact")).toBe(true);
+    expect(postState.supersededPacks.length).toBe(4);
+    expect(postState.compaction.queued).toBe(false);
   });
 
   it("fetch after compaction does not produce duplicate REF_DELTA entries", async () => {
-    // Regression test for broken `git pull` after compaction.
-    //
-    // After compaction, the active snapshot is newest-first:
-    //   [compacted pack (newest seqHi), non-source pack (older)]
-    // If the non-source pack has an OFS_DELTA whose in-pack base chain
-    // reaches an entry with the same OID as a full object in the compacted
-    // pack, the OFS_DELTA base chase adds that entry by pack-local offset —
-    // bypassing OID-level dedup. The output pack then has two entries for
-    // the same OID, causing git's index-pack to reject the pack with
-    // "REF_DELTA at offset X already resolved (duplicate base Y)".
-    //
-    // The fix canonicalizes OFS_DELTA bases via resolveOrderedEntryByOid so
-    // the position-based dedup in addEntry catches cross-pack duplicates.
-
-    const owner = "o";
-    const repo = uniqueRepoId("stream-compaction-fetch-dup");
-    const seededRepo = await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const id = env.REPO_DO.idFromName(repoId);
-    const getStub = () => env.REPO_DO.get(id);
-
-    const author = "You <you@example.com> 0 +0000";
-
-    // Shared blob: appears as a full object in a source pack, and as an
-    // identity REF_DELTA in the non-source pack. After compaction, both
-    // the compacted pack and the non-source pack contain this OID.
-    const sharedBlobPayload = new TextEncoder().encode("shared content for fetch test\n");
-    const sharedBlob = await encodeGitObject("blob", sharedBlobPayload);
-
-    // Child blob: stored as OFS_DELTA based on the shared blob in the
-    // non-source pack. Its base chase is the path that triggers the
-    // cross-pack duplicate. Must be referenced by a tree to be needed.
-    const childBlobFullPayload = new Uint8Array([
-      ...sharedBlobPayload,
-      ...new TextEncoder().encode("extra\n"),
-    ]);
-    const childBlob = await encodeGitObject("blob", childBlobFullPayload);
-
-    // Build 4 source packs with distinct commits. Source pack 0 includes
-    // the shared blob as a full object.
-    const sourcePacks: Array<{ name: string; packBytes: Uint8Array }> = [];
-    let parentOid: string | undefined;
-
-    for (let i = 0; i < 4; i++) {
-      const blobPayload = new TextEncoder().encode(`source content fetch ${i}\n`);
-      const blob = await encodeGitObject("blob", blobPayload);
-
-      const treeEntries = [{ mode: "100644" as const, name: `file-${i}.txt`, oid: blob.oid }];
-      if (i === 0) {
-        treeEntries.push({ mode: "100644" as const, name: "shared.txt", oid: sharedBlob.oid });
-      }
-      const treePayload = buildTreePayload(treeEntries);
-      const tree = await encodeGitObject("tree", treePayload);
-
-      const commitText =
-        `tree ${tree.oid}\n` +
-        (parentOid ? `parent ${parentOid}\n` : "") +
-        `author ${author}\ncommitter ${author}\n\nsource fetch ${i}\n`;
-      const commit = await encodeGitObject("commit", new TextEncoder().encode(commitText));
-      parentOid = commit.oid;
-
-      const objects: Array<{ type: "blob" | "tree" | "commit"; payload: Uint8Array }> = [
-        { type: "blob", payload: blobPayload },
-        { type: "tree", payload: treePayload },
-        { type: "commit", payload: new TextEncoder().encode(commitText) },
-      ];
-      if (i === 0) {
-        objects.unshift({ type: "blob", payload: sharedBlobPayload });
-      }
-
-      sourcePacks.push({ name: `pack-src-${i}.pack`, packBytes: await buildPack(objects) });
-    }
-
-    // Build a newest pack that contributes a real commit to the graph.
-    // Layout (by entry index):
-    //   0: identity REF_DELTA for sharedBlob (resolves to sharedBlob.oid)
-    //   1: OFS_DELTA child blob based on entry 0 (resolves to childBlob.oid)
-    //   2: tree referencing the child blob
-    //   3: commit (child of last source commit) referencing tree 2
-    //
-    // During fetch, the child blob (entry 1) is needed because the tree
-    // references it. Its OFS_DELTA base chase reaches entry 0 (shared blob
-    // OID), which was already selected from the compacted pack — the
-    // cross-pack duplicate that this test guards against.
-    const identityDelta = buildAppendOnlyDelta(sharedBlobPayload, new Uint8Array(0));
-    const childDelta = buildAppendOnlyDelta(sharedBlobPayload, new TextEncoder().encode("extra\n"));
-
-    const newestTreePayload = buildTreePayload([
-      { mode: "100644" as const, name: "child.txt", oid: childBlob.oid },
-      { mode: "100644" as const, name: "shared.txt", oid: sharedBlob.oid },
-    ]);
-    const newestTree = await encodeGitObject("tree", newestTreePayload);
-
-    const newestCommitText =
-      `tree ${newestTree.oid}\n` +
-      `parent ${parentOid}\n` +
-      `author ${author}\ncommitter ${author}\n\nnewest with child blob\n`;
-    const newestCommit = await encodeGitObject(
-      "commit",
-      new TextEncoder().encode(newestCommitText)
+    const { cookieHeader, doName: repoId } = await setupRepoForTests(
+      env,
+      "o",
+      uniqueRepoId("stream-compaction-fetch-dup")
     );
+    const getStub = () => getRepoStub(env, repoId);
+    const { sourcePacks, sourceOids, tip, sharedPayload, sharedOid, identityDelta } =
+      await buildSharedBlobHistory();
 
+    // The child's OFS_DELTA points to an identity REF_DELTA in this pack.
+    // Following that local offset must not emit the shared base a second time.
+    const suffix = new TextEncoder().encode("extra\n");
+    const childOid = await computeOid("blob", new Uint8Array([...sharedPayload, ...suffix]));
+    const childDelta = buildAppendOnlyDelta(sharedPayload, suffix);
+    const tree = await makeTree(
+      buildTreePayload([
+        { mode: "100644", name: "child.txt", oid: childOid },
+        { mode: "100644", name: "shared.txt", oid: sharedOid },
+      ])
+    );
+    const newestCommit = await makeCommit(tree.oid, "newest with child blob\n", [tip]);
     const newestPackBytes = await buildPack([
-      { type: "ref-delta", baseOid: sharedBlob.oid, delta: identityDelta },
+      { type: "ref-delta", baseOid: sharedOid, delta: identityDelta },
       { type: "ofs-delta", baseIndex: 0, delta: childDelta },
-      { type: "tree", payload: newestTreePayload },
-      { type: "commit", payload: new TextEncoder().encode(newestCommitText) },
+      { type: "tree", payload: tree.payload },
+      { type: "commit", payload: newestCommit.payload },
     ]);
     const newestPack = { name: "pack-newest-fetch-dup.pack", packBytes: newestPackBytes };
 
@@ -836,132 +725,42 @@ describe("streaming compaction", () => {
     expect(compactResult.acked).toBe(true);
     expect(compactResult.retried).toBe(false);
 
-    const postState = await getDebugState(owner, repo, seededRepo.cookieHeader);
-    expect(postState.activePacks?.some((p) => p.kind === "compact")).toBe(true);
+    const postState = await getDebugState(repoId, cookieHeader);
+    expect(postState.activePacks.some((p) => p.kind === "compact")).toBe(true);
 
-    // Fetch all objects (clone scenario) — this is the path that was broken.
-    const fetchResponse = await workerExports.default.fetch(
-      `https://example.com/${owner}/${repo}/git-upload-pack`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-git-upload-pack-request",
-          "Git-Protocol": "version=2",
-        },
-        body: buildFetchBody({ wants: [newestCommit.oid], done: true }),
-      } as any
-    );
-    expect(fetchResponse.status).toBe(200);
-
-    // Extract sideband-encoded pack bytes from the response.
-    const bytes = new Uint8Array(await fetchResponse.arrayBuffer());
-    const lines = decodePktLines(bytes);
-    const packChunks: Uint8Array[] = [];
-    let inPackfile = false;
-    for (const line of lines) {
-      if (line.type === "line" && line.text === "packfile\n") {
-        inPackfile = true;
-        continue;
-      }
-      if (inPackfile && line.type === "line" && line.raw && line.raw[0] === 0x01) {
-        packChunks.push(line.raw.subarray(1));
-      }
-    }
-    const packOut = concatChunks(packChunks);
-
-    // Basic pack header sanity check.
-    expect(new TextDecoder().decode(packOut.subarray(0, 4))).toBe("PACK");
-
-    // Index the returned pack and verify no duplicate OIDs.
-    const verifyKey = `verify/compaction-fetch-dup-${Date.now()}.pack`;
-    await env.REPO_BUCKET.put(verifyKey, packOut);
-    const verifyResult = await indexTestPack(env, verifyKey, packOut.byteLength);
-
-    const oidSet = new Set<string>();
-    for (let i = 0; i < verifyResult.idxView.count; i++) {
-      const oidBytes = verifyResult.idxView.rawNames.subarray(i * 20, (i + 1) * 20);
-      oidSet.add(bytesToHex(oidBytes));
-    }
-    // Intentionally stricter than git index-pack (which tolerates duplicate
-    // full objects and OFS identity deltas, but rejects duplicate REF_DELTAs).
-    // Our rewrite should never produce ANY duplicate OIDs in the output pack.
-    expect(oidSet.size).toBe(verifyResult.idxView.count);
-
-    // Also verify after superseded pack deletion — compacted pack is sole
-    // source for the merged objects, no duplicates possible.
-    const supersededKeys =
-      postState.supersededPacks?.map((p) => p.key).filter((k): k is string => !!k) ?? [];
-    if (supersededKeys.length > 0) {
-      await deleteSupersededOnce(repoId, supersededKeys);
+    // Re-index the actual clone on both sides of deletion. Every logical
+    // object, including the shared base, must appear exactly once.
+    async function cloneOids() {
+      const response = await postFetch(repoId, { wants: [newestCommit.oid], done: true });
+      const { pack, objectCount } = await readFetchPack(response);
+      const oids = await readFetchOids(pack);
+      expect(oids).toHaveLength(objectCount);
+      expect(new Set(oids).size).toBe(objectCount);
+      expect(oids).toEqual([...sourceOids, newestCommit.oid, tree.oid, childOid].sort());
+      return oids;
     }
 
-    const fetchResponse2 = await workerExports.default.fetch(
-      `https://example.com/${owner}/${repo}/git-upload-pack`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-git-upload-pack-request",
-          "Git-Protocol": "version=2",
-        },
-        body: buildFetchBody({ wants: [newestCommit.oid], done: true }),
-      } as any
-    );
-    expect(fetchResponse2.status).toBe(200);
-
-    const bytes2 = new Uint8Array(await fetchResponse2.arrayBuffer());
-    const lines2 = decodePktLines(bytes2);
-    const packChunks2: Uint8Array[] = [];
-    let inPackfile2 = false;
-    for (const line of lines2) {
-      if (line.type === "line" && line.text === "packfile\n") {
-        inPackfile2 = true;
-        continue;
-      }
-      if (inPackfile2 && line.type === "line" && line.raw && line.raw[0] === 0x01) {
-        packChunks2.push(line.raw.subarray(1));
-      }
-    }
-    const packOut2 = concatChunks(packChunks2);
-    expect(new TextDecoder().decode(packOut2.subarray(0, 4))).toBe("PACK");
-
-    const verifyKey2 = `verify/compaction-fetch-post-delete-${Date.now()}.pack`;
-    await env.REPO_BUCKET.put(verifyKey2, packOut2);
-    const verifyResult2 = await indexTestPack(env, verifyKey2, packOut2.byteLength);
-
-    const oidSet2 = new Set<string>();
-    for (let i = 0; i < verifyResult2.idxView.count; i++) {
-      const oidBytes = verifyResult2.idxView.rawNames.subarray(i * 20, (i + 1) * 20);
-      oidSet2.add(bytesToHex(oidBytes));
-    }
-    expect(oidSet2.size).toBe(verifyResult2.idxView.count);
+    const before = await cloneOids();
+    const supersededKeys = postState.supersededPacks.map((p) => p.key);
+    expect(supersededKeys).toHaveLength(4);
+    expect((await deleteSupersededOnce(repoId, supersededKeys)).acked).toBe(true);
+    expect(await cloneOids()).toEqual(before);
   });
 
   it("keeps active pack counts bounded after repeated pushes and compaction drains", async () => {
-    const owner = "o";
-    const repo = uniqueRepoId("stream-compaction-bounded");
-    const seededRepo = await setupRepoForTests(env, owner, repo);
-    const repoId = `${owner}/${repo}`;
-    const seeded = await seedPackFirstRepo(repoId);
-    await promoteToStreaming(owner, repo);
-
-    await pushOverflowingStreamingHistory({
-      owner,
-      repo,
-      repoId,
-      startingCommitOid: seeded.nextCommit.oid,
-      updates: 8,
-    });
-
+    const { repoId, cookieHeader } = await pushOverflowingRepo("stream-compaction-bounded", 8);
     for (let attempt = 0; attempt < 6; attempt++) {
-      const queuedState = await getDebugState(owner, repo, seededRepo.cookieHeader);
-      if (!queuedState.compaction?.queued) break;
+      const queuedState = await getDebugState(repoId, cookieHeader);
+      if (!queuedState.compaction.queued) break;
       const result = await compactOnce(repoId);
       expect(result.acked || result.retried).toBe(true);
     }
 
-    const finalState = await getDebugState(owner, repo, seededRepo.cookieHeader);
+    const finalState = await getDebugState(repoId, cookieHeader);
     const counts = new Map<number, number>();
-    for (const pack of finalState.activePacks || []) {
+    expect(finalState.compaction.queued).toBe(false);
+    expect(finalState.activePacks.length).toBeGreaterThan(0);
+    for (const pack of finalState.activePacks) {
       counts.set(pack.tier, (counts.get(pack.tier) || 0) + 1);
     }
     for (const count of counts.values()) {

@@ -1,18 +1,29 @@
 import type { PackRefSnapshotEntry } from "@/worker/git/pack/refIndex";
+import type { SelectedPackEntries } from "./types";
 
-import { bytesToHex, createLogger, hexToBytes, isValidOid } from "@/worker/common";
-import { findOidIndexFromBytes } from "@/worker/git/object-store";
+import { bytesToHex, hexToBytes, isValidOid } from "@/worker/common/hex";
+import { createLogger } from "@/worker/common/logger";
 import {
+  findOidIndexFromBytes,
+  firstOidIndexInRun,
+  getOidHexAt,
+} from "@/worker/git/object-store/idxView";
+import {
+  getPackRefCount,
+  getPackRefObjectType,
   getPackRefRawRefAt,
-  getPackRefTypeCode,
   visitPackRefRawRefsAt,
 } from "@/worker/git/pack/refIndex";
 
-const HAVE_CAP = 128;
-const MAINLINE_ENRICHMENT_BUDGET = 20;
-const CLOSURE_TIMEOUT_MS = 49_000;
 const MISSING_REF_CAP = 1024;
-const OID_BYTES = 20;
+
+// Searching behind a have is optional. Spend a small initial allowance on
+// divergent tips, then pay for further probes only as the wanted walk grows.
+const COMMON_LOOKAHEAD = 16;
+const COMMON_PROBES_PER_EDGE = 2;
+// Each walk has this much fixed slack. For tree comparisons it covers files
+// present only on the old side, even after a large deletion in one directory.
+const MAX_COMMON_LOOKAHEAD = 4096;
 
 export type RefClosureStats = {
   indexedObjects: number;
@@ -21,503 +32,435 @@ export type RefClosureStats = {
   needed: number;
   missing: number;
   edgeVisits: number;
+  commonEdgeVisits: number;
   duplicateQueueSkips: number;
 };
 
 export type RefClosureResult =
   | {
       type: "Ready";
-      neededOids: string[];
+      neededEntries: SelectedPackEntries;
       ackOids: string[];
       stats: RefClosureStats;
     }
   | {
+      type: "Missing";
+      oid: string;
+      stats: RefClosureStats;
+    }
+  | {
       type: "BudgetExceeded";
-      neededOids: string[];
-      ackOids: string[];
-      reason: "timeout" | "missing-ref-budget";
+      reason: "missing-ref-budget";
       stats: RefClosureStats;
     };
 
-type ClosureIndex = {
-  packBaseOrdinals: Uint32Array;
-  objectCount: number;
-};
-
 type LocatedObject = {
   packSlot: number;
-  oidIndex: number;
-  ordinal: number;
+  entryIndex: number;
 };
 
-type CommonHave = {
-  oid: string;
-  located: LocatedObject;
-};
-
-type LocatedObjectQueue = {
-  packSlots: Uint32Array;
-  oidIndices: Uint32Array;
-  cursor: number;
-  count: number;
-};
-
-// Mainline enrichment is intentionally tiny, so raw OIDs keep that side walk
-// simple without affecting the bounded final closure queue below.
-type RawOidQueue = {
-  rawOids: Uint8Array;
-  cursor: number;
-  count: number;
-};
-
-function buildClosureIndex(packs: PackRefSnapshotEntry[]): ClosureIndex {
-  const packBaseOrdinals = new Uint32Array(packs.length + 1);
-  let objectCount = 0;
-
-  for (let packSlot = 0; packSlot < packs.length; packSlot++) {
-    packBaseOrdinals[packSlot] = objectCount;
-    objectCount += packs[packSlot]!.idx.count;
-  }
-  packBaseOrdinals[packs.length] = objectCount;
-
-  return { packBaseOrdinals, objectCount };
-}
-
+// The first matching pack in the immutable snapshot owns this logical OID.
+// Duplicate encodings remain available to the separate delta-base planner.
 function locateObject(
   packs: PackRefSnapshotEntry[],
-  closureIndex: ClosureIndex,
   rawOid: Uint8Array,
-  rawOidStart: number
+  start = 0
 ): LocatedObject | undefined {
   for (let packSlot = 0; packSlot < packs.length; packSlot++) {
-    const oidIndex = findOidIndexFromBytes(packs[packSlot]!.idx, rawOid, rawOidStart);
-    if (oidIndex < 0) continue;
-    return {
-      packSlot,
-      oidIndex,
-      ordinal: closureIndex.packBaseOrdinals[packSlot]! + oidIndex,
-    };
+    // A v2 local edge points into its own idx. Only take the shortcut after
+    // searching all higher-priority packs, and canonicalize duplicate rows
+    // identically for local edges, external edges, and explicit wants.
+    const { idx } = packs[packSlot];
+    const hit = rawOid === idx.rawNames ? start / 20 : findOidIndexFromBytes(idx, rawOid, start);
+    if (hit >= 0) return { packSlot, entryIndex: firstOidIndexInRun(idx, hit) };
   }
   return undefined;
 }
 
-function createLocatedObjectQueue(initialEntries: number): LocatedObjectQueue {
-  const initialCapacity = Math.max(initialEntries, 16);
-  return {
-    packSlots: new Uint32Array(initialCapacity),
-    oidIndices: new Uint32Array(initialCapacity),
-    cursor: 0,
-    count: 0,
-  };
-}
+// Store positions in the exact representation consumed by pack assembly.
+// A small incremental fetch should grow with the visited frontier, without an
+// object, map entry, or hex string retained for each node of the history.
+class EntryQueue implements SelectedPackEntries {
+  packSlots = new Uint32Array(16);
+  entryIndices = new Uint32Array(16);
+  count = 0;
 
-function ensureLocatedObjectQueueCapacity(queue: LocatedObjectQueue, nextCount: number): void {
-  if (nextCount <= queue.packSlots.length) return;
-
-  let nextCapacity = queue.packSlots.length;
-  while (nextCapacity < nextCount) nextCapacity *= 2;
-
-  const nextPackSlots = new Uint32Array(nextCapacity);
-  const nextOidIndices = new Uint32Array(nextCapacity);
-  nextPackSlots.set(queue.packSlots);
-  nextOidIndices.set(queue.oidIndices);
-  queue.packSlots = nextPackSlots;
-  queue.oidIndices = nextOidIndices;
-}
-
-function pushLocatedObject(queue: LocatedObjectQueue, located: LocatedObject): void {
-  ensureLocatedObjectQueueCapacity(queue, queue.count + 1);
-  queue.packSlots[queue.count] = located.packSlot;
-  queue.oidIndices[queue.count] = located.oidIndex;
-  queue.count++;
-}
-
-function createRawOidQueue(initialEntries: number): RawOidQueue {
-  return {
-    rawOids: new Uint8Array(Math.max(initialEntries, 16) * OID_BYTES),
-    cursor: 0,
-    count: 0,
-  };
-}
-
-function ensureRawOidQueueCapacity(queue: RawOidQueue, nextCount: number): void {
-  if (nextCount * OID_BYTES <= queue.rawOids.byteLength) return;
-
-  let nextCapacity = queue.rawOids.byteLength / OID_BYTES;
-  while (nextCapacity < nextCount) nextCapacity *= 2;
-
-  const nextRawOids = new Uint8Array(nextCapacity * OID_BYTES);
-  nextRawOids.set(queue.rawOids);
-  queue.rawOids = nextRawOids;
-}
-
-function pushRawOid(queue: RawOidQueue, rawOid: Uint8Array, rawOidStart: number): void {
-  ensureRawOidQueueCapacity(queue, queue.count + 1);
-  queue.rawOids.set(rawOid.subarray(rawOidStart, rawOidStart + OID_BYTES), queue.count * OID_BYTES);
-  queue.count++;
-}
-
-function findCommonHavesInSnapshot(
-  packs: PackRefSnapshotEntry[],
-  closureIndex: ClosureIndex,
-  haves: string[]
-): CommonHave[] {
-  const cappedHaves = haves.slice(0, HAVE_CAP);
-  const found: CommonHave[] = [];
-  const seenFlags = new Uint8Array(closureIndex.objectCount);
-
-  for (const have of cappedHaves) {
-    const oid = have.toLowerCase();
-    if (!isValidOid(oid)) continue;
-
-    const rawOid = hexToBytes(oid);
-    const located = locateObject(packs, closureIndex, rawOid, 0);
-    if (!located) continue;
-    if (seenFlags[located.ordinal]) continue;
-
-    seenFlags[located.ordinal] = 1;
-    found.push({ oid, located });
+  push(entry: LocatedObject): void {
+    if (this.count === this.packSlots.length) {
+      const nextSlots = new Uint32Array(this.count * 2);
+      const nextIndices = new Uint32Array(this.count * 2);
+      nextSlots.set(this.packSlots);
+      nextIndices.set(this.entryIndices);
+      this.packSlots = nextSlots;
+      this.entryIndices = nextIndices;
+    }
+    this.packSlots[this.count] = entry.packSlot;
+    this.entryIndices[this.count] = entry.entryIndex;
+    this.count++;
   }
 
-  return found;
-}
-
-function enqueueLocatedObject(
-  queue: LocatedObjectQueue,
-  queuedFlags: Uint8Array,
-  located: LocatedObject,
-  duplicateQueueSkips: { value: number }
-): void {
-  if (queuedFlags[located.ordinal]) {
-    duplicateQueueSkips.value++;
-    return;
+  at(index: number): LocatedObject {
+    return { packSlot: this.packSlots[index], entryIndex: this.entryIndices[index] };
   }
-
-  queuedFlags[located.ordinal] = 1;
-  pushLocatedObject(queue, located);
 }
 
-function recordMissingOid(args: {
-  oid: string;
-  missingSeen: Set<string>;
-  missingNeeded: Set<string>;
-  includeNeeded: boolean;
-}): "recorded" | "duplicate" | "budget-exceeded" {
-  if (args.missingSeen.has(args.oid)) return "duplicate";
-  if (args.missingSeen.size >= MISSING_REF_CAP) return "budget-exceeded";
+const WANTED = 1;
+const COMMON = 2;
+const EXPANDED = 4;
+const ADVERTISED = 8;
+const BOUNDARY_TREE = 16;
 
-  args.missingSeen.add(args.oid);
-  if (args.includeNeeded) {
-    args.missingNeeded.add(args.oid);
-  }
-  return "recorded";
-}
-
-function addNeededObject(
-  located: LocatedObject,
-  neededFlags: Uint8Array,
-  neededPackSlots: { values: Uint32Array },
-  neededOidIndices: { values: Uint32Array },
-  neededCountRef: { value: number }
-): void {
-  if (neededFlags[located.ordinal]) return;
-  neededFlags[located.ordinal] = 1;
-
-  if (neededCountRef.value >= neededPackSlots.values.length) {
-    const nextLength = Math.max(neededPackSlots.values.length * 2, 16);
-    const nextPackSlots = new Uint32Array(nextLength);
-    const nextOidIndices = new Uint32Array(nextLength);
-    nextPackSlots.set(neededPackSlots.values);
-    nextOidIndices.set(neededOidIndices.values);
-    neededPackSlots.values = nextPackSlots;
-    neededOidIndices.values = nextOidIndices;
-  }
-
-  neededPackSlots.values[neededCountRef.value] = located.packSlot;
-  neededOidIndices.values[neededCountRef.value] = located.oidIndex;
-  neededCountRef.value++;
-}
-
-function buildNeededOids(args: {
-  packs: PackRefSnapshotEntry[];
-  neededPackSlots: Uint32Array;
-  neededOidIndices: Uint32Array;
-  neededCount: number;
-  missingNeeded: Set<string>;
-}): string[] {
-  const neededOids: string[] = [];
-  for (let index = 0; index < args.neededCount; index++) {
-    const packSlot = args.neededPackSlots[index]!;
-    const oidIndex = args.neededOidIndices[index]!;
-    const rawNames = args.packs[packSlot]!.idx.rawNames;
-    const oidStart = oidIndex * OID_BYTES;
-    neededOids.push(bytesToHex(rawNames.subarray(oidStart, oidStart + OID_BYTES)));
-  }
-
-  for (const oid of args.missingNeeded) {
-    neededOids.push(oid);
-  }
-  return neededOids;
-}
-
-function buildRefClosureStats(args: {
-  closureIndex: ClosureIndex;
-  queue: LocatedObjectQueue;
-  seenCount: number;
-  neededCount: number;
-  missingSeen: Set<string>;
-  missingNeeded: Set<string>;
-  edgeVisits: number;
-  duplicateQueueSkips: number;
-}): RefClosureStats {
-  return {
-    indexedObjects: args.closureIndex.objectCount,
-    queued: args.queue.count,
-    seen: args.seenCount,
-    needed: args.neededCount + args.missingNeeded.size,
-    missing: args.missingSeen.size,
-    edgeVisits: args.edgeVisits,
-    duplicateQueueSkips: args.duplicateQueueSkips,
-  };
-}
-
-export async function computeNeededFromPackRefs(args: {
+type RefClosureOptions = {
   logLevel?: string;
   repoId: string;
   packs: PackRefSnapshotEntry[];
   wants: string[];
   haves: string[];
-  onProgress?: (message: string) => void;
-}): Promise<RefClosureResult> {
+  signal?: AbortSignal;
+};
+
+/**
+ * Plan full, unfiltered fetches from logical Git edges. Only a have or an
+ * object reached from a have proves the client has an object. Exhausting
+ * optional common-side work may send extra objects, never omit required data.
+ * A missing required edge cannot yield a partial pack. Workers' clock does
+ * not advance during this synchronous walk. Bound work by graph edges: each
+ * wanted row is queued once, with at most one replay of commit and tag rows
+ * after a late meeting. Common-side probes have separate limits below.
+ */
+export function computeNeededFromPackRefs(args: RefClosureOptions): RefClosureResult {
+  const { packs, signal } = args;
   const log = createLogger(args.logLevel, { service: "RefClosure", repoId: args.repoId });
-  const startTime = Date.now();
-  const closureIndex = buildClosureIndex(args.packs);
-  const stopFlags = new Uint8Array(closureIndex.objectCount);
-  const missingStop = new Set<string>();
-  let stopCount = 0;
+  signal?.throwIfAborted();
 
-  args.onProgress?.("Finding common commits...\n");
-  const commonHaves = findCommonHavesInSnapshot(args.packs, closureIndex, args.haves);
-  const ackOids = commonHaves.map((have) => have.oid);
-  for (const have of commonHaves) {
-    if (stopFlags[have.located.ordinal]) continue;
-    stopFlags[have.located.ordinal] = 1;
-    stopCount++;
+  const flags = packs.map((pack) => new Uint8Array(pack.idx.count));
+  const history = new EntryQueue();
+  const content = new EntryQueue();
+  const commonHistory = new EntryQueue();
+  const boundaryTrees = new EntryQueue();
+  const commonTrees = new EntryQueue();
+  const missing = new Set<string>();
+  const ackOids: string[] = [];
+  const stats: RefClosureStats = {
+    indexedObjects: flags.reduce((count, pack) => count + pack.length, 0),
+    queued: 0,
+    seen: 0,
+    needed: 0,
+    missing: 0,
+    edgeVisits: 0,
+    commonEdgeVisits: 0,
+    duplicateQueueSkips: 0,
+  };
+
+  let missingLimitExceeded = false;
+  let lateMeeting = false;
+  let commonCursor = 0;
+  let commonRefOffset = 0;
+  let ancestryProbes = 0;
+
+  function recordMissing(oid: string): void {
+    if (missing.size >= MISSING_REF_CAP && !missing.has(oid)) {
+      missingLimitExceeded = true;
+      return;
+    }
+    missing.add(oid);
+    stats.missing = missing.size;
   }
 
-  if (commonHaves.length > 0 && commonHaves.length < 10) {
-    const mainlineQueue = createRawOidQueue(commonHaves.length + MAINLINE_ENRICHMENT_BUDGET);
-    for (const have of commonHaves) {
-      const rawNames = args.packs[have.located.packSlot]!.idx.rawNames;
-      pushRawOid(mainlineQueue, rawNames, have.located.oidIndex * OID_BYTES);
+  function isCommon(entry: LocatedObject): boolean {
+    return (flags[entry.packSlot][entry.entryIndex] & COMMON) !== 0;
+  }
+
+  function markCommon(entry: LocatedObject, fromBoundary = false): void {
+    const { packSlot, entryIndex } = entry;
+    const packFlags = flags[packSlot];
+    const kind = getPackRefObjectType(packs[packSlot].refs, entryIndex);
+    // A tree can be both an unrelated have's root and a descendant of the
+    // actual merge boundary. Promote it once and skip its lower-priority copy.
+    if (fromBoundary && kind === "tree" && !(packFlags[entryIndex] & BOUNDARY_TREE)) {
+      packFlags[entryIndex] |= COMMON | BOUNDARY_TREE;
+      boundaryTrees.push(entry);
+      return;
+    }
+    if (packFlags[entryIndex] & COMMON) return;
+    if (packFlags[entryIndex] & EXPANDED) lateMeeting = true;
+    packFlags[entryIndex] |= COMMON;
+    if (kind === "tree") commonTrees.push(entry);
+    else if (kind === "commit" || kind === "tag") commonHistory.push(entry);
+  }
+
+  function collectCommonRoots(): void {
+    // Only after the history walk do we know which common commits the wants
+    // actually reach. Compare those trees first, including at deeper levels.
+    for (let index = 0; index < commonHistory.count; index++) {
+      const { packSlot, entryIndex } = commonHistory.at(index);
+      const { refs } = packs[packSlot];
+      if (getPackRefObjectType(refs, entryIndex) !== "commit") continue;
+      const treeOid = getPackRefRawRefAt(refs, entryIndex, 0);
+      if (!treeOid) continue;
+      stats.commonEdgeVisits++;
+      const tree = locateObject(packs, treeOid);
+      if (tree && getPackRefObjectType(packs[tree.packSlot].refs, tree.entryIndex) === "tree") {
+        const reached = (flags[packSlot][entryIndex] & WANTED) !== 0;
+        markCommon(tree, reached);
+      }
+    }
+  }
+
+  function enqueueWanted(entry: LocatedObject): void {
+    const { packSlot, entryIndex } = entry;
+    if (flags[packSlot][entryIndex] & WANTED) {
+      stats.duplicateQueueSkips++;
+      return;
+    }
+    flags[packSlot][entryIndex] |= WANTED;
+    const kind = getPackRefObjectType(packs[packSlot].refs, entryIndex);
+    if (kind === "commit" || kind === "tag") history.push(entry);
+    else content.push(entry);
+    stats.queued++;
+  }
+
+  function enqueueReference(raw: Uint8Array, start: number, treeChild = false): void {
+    if (missingLimitExceeded) return;
+    stats.edgeVisits++;
+    const entry = locateObject(packs, raw, start);
+    if (!entry) {
+      recordMissing(bytesToHex(raw.subarray(start, start + 20)));
+      return;
+    }
+    if (treeChild) {
+      // Gitlinks are excluded by the sidecar writer. A remaining edge into
+      // history would bypass the completed commit pass, so reject it.
+      const kind = getPackRefObjectType(packs[entry.packSlot].refs, entry.entryIndex);
+      if (kind !== "tree" && kind !== "blob") {
+        recordMissing(bytesToHex(raw.subarray(start, start + 20)));
+        return;
+      }
+    }
+    enqueueWanted(entry);
+  }
+
+  function enqueueTreeChild(raw: Uint8Array, start: number): void {
+    enqueueReference(raw, start, true);
+  }
+
+  // Inspect all parents, in breadth-first order. Counting each probe (even
+  // an end-of-list) bounds optional work on octopus merges and many roots.
+  function advanceCommonHistory(limit: number): void {
+    while (commonCursor < commonHistory.count && ancestryProbes < limit) {
+      const { packSlot, entryIndex } = commonHistory.at(commonCursor);
+      const { refs } = packs[packSlot];
+      const firstParent = getPackRefObjectType(refs, entryIndex) === "commit" ? 1 : 0;
+      const raw = getPackRefRawRefAt(refs, entryIndex, firstParent + commonRefOffset);
+      ancestryProbes++;
+      if (!raw) {
+        commonCursor++;
+        commonRefOffset = 0;
+        continue;
+      }
+      commonRefOffset++;
+      stats.commonEdgeVisits++;
+      const next = locateObject(packs, raw);
+      if (next) markCommon(next);
+    }
+  }
+
+  function walkHistory(searchCommon: boolean): void {
+    for (const want of args.wants) {
+      if (missingLimitExceeded) return;
+      const entry = isValidOid(want) && locateObject(packs, hexToBytes(want));
+      if (entry) enqueueWanted(entry);
+      else recordMissing(want);
     }
 
-    let walked = 0;
-    while (mainlineQueue.cursor < mainlineQueue.count && walked < MAINLINE_ENRICHMENT_BUDGET) {
-      if (Date.now() - startTime > 2_000) break;
+    for (let index = 0; index < history.count; index++) {
+      if (missingLimitExceeded) return;
+      const entry = history.at(index);
+      stats.seen++;
+      if (isCommon(entry)) continue;
 
-      const oidStart = mainlineQueue.cursor * OID_BYTES;
-      mainlineQueue.cursor++;
-      const located = locateObject(args.packs, closureIndex, mainlineQueue.rawOids, oidStart);
-      if (!located) continue;
+      const { packSlot, entryIndex } = entry;
+      const { refs, idx } = packs[packSlot];
+      flags[packSlot][entryIndex] |= EXPANDED;
+      const before = history.count;
+      const edgesBefore = stats.edgeVisits;
+      // Commits store [root tree, ...all parents]. Tags store one target,
+      // which may itself be an annotated tag, a tree, or a blob.
+      visitPackRefRawRefsAt(refs, entryIndex, enqueueReference);
+      if (stats.edgeVisits === edgesBefore) recordMissing(getOidHexAt(idx, entryIndex));
 
-      // Commit sidecars store refs as [tree, first-parent, ...remaining-parents].
-      if (getPackRefTypeCode(args.packs[located.packSlot]!.refs, located.oidIndex) !== 1) {
+      // An ordinary fast-forward ending at an advertised parent requires no
+      // ancestor expansion. Only search behind haves for unresolved branches.
+      if (!searchCommon || commonCursor === commonHistory.count) continue;
+      for (let parent = before; parent < history.count; parent++) {
+        if (isCommon(history.at(parent))) continue;
+        const limit = Math.min(
+          MAX_COMMON_LOOKAHEAD,
+          COMMON_LOOKAHEAD + stats.edgeVisits * COMMON_PROBES_PER_EDGE
+        );
+        advanceCommonHistory(limit);
+        break;
+      }
+    }
+  }
+
+  function compareTreeLevel(
+    queue: EntryQueue,
+    start: number,
+    end: number,
+    roots: boolean,
+    probes: number
+  ): number {
+    const fromBoundary = queue === boundaryTrees;
+    function compareChild(raw: Uint8Array, offset: number): void {
+      stats.commonEdgeVisits++;
+      const next = locateObject(packs, raw, offset);
+      if (next) markCommon(next, fromBoundary);
+    }
+
+    for (let index = start; index < end && probes > 0; index++) {
+      const { packSlot, entryIndex } = queue.at(index);
+      const state = flags[packSlot][entryIndex];
+      if (!fromBoundary && state & BOUNDARY_TREE) continue;
+      // An incoming merge can reuse the boundary root while its other parent
+      // changes files relative to it. Below the roots, skip equal subtrees.
+      if (!roots && state & WANTED) continue;
+      const { refs } = packs[packSlot];
+      const children = getPackRefCount(refs, entryIndex);
+      if (children <= probes) {
+        visitPackRefRawRefsAt(refs, entryIndex, compareChild);
+        probes -= children;
         continue;
       }
 
-      const firstParent = getPackRefRawRefAt(
-        args.packs[located.packSlot]!.refs,
-        located.oidIndex,
-        1
+      // For exceptionally wide deletions the retained entries can be at
+      // either end. Never infer a match from the uninspected middle.
+      const prefix = Math.ceil(probes / 2);
+      for (let child = 0; child < probes; child++) {
+        const offset = child < prefix ? child : children - probes + child;
+        const raw = getPackRefRawRefAt(refs, entryIndex, offset);
+        if (raw) compareChild(raw, 0);
+      }
+      return 0;
+    }
+    return probes;
+  }
+
+  function walkContent(): void {
+    collectCommonRoots();
+    let start = 0;
+    let boundaryStart = 0;
+    let commonStart = 0;
+    let deletionAllowance = MAX_COMMON_LOOKAHEAD;
+    while (start < content.count) {
+      const end = content.count;
+      const edgesBefore = stats.edgeVisits;
+      for (let index = start; index < end; index++) {
+        if (missingLimitExceeded) return;
+        const entry = content.at(index);
+        stats.seen++;
+        if (isCommon(entry)) continue;
+        const { refs } = packs[entry.packSlot];
+        if (getPackRefObjectType(refs, entry.entryIndex) === "tree") {
+          visitPackRefRawRefsAt(refs, entry.entryIndex, enqueueTreeChild);
+        }
+      }
+
+      // Mark matching children before descending. Only the reached roots
+      // and their descendants can use the extra allowance for deleted files.
+      const wantedEdges = stats.edgeVisits - edgesBefore;
+      if (!wantedEdges || missingLimitExceeded) return;
+      const boundaryEnd = boundaryTrees.count;
+      const commonEnd = commonTrees.count;
+      const probes = wantedEdges * COMMON_PROBES_PER_EDGE;
+      const remaining = compareTreeLevel(
+        boundaryTrees,
+        boundaryStart,
+        boundaryEnd,
+        start === 0,
+        probes + deletionAllowance
       );
-      if (!firstParent) continue;
-
-      const parentLocated = locateObject(args.packs, closureIndex, firstParent, 0);
-      if (parentLocated) {
-        if (stopFlags[parentLocated.ordinal]) continue;
-        stopFlags[parentLocated.ordinal] = 1;
-        stopCount++;
-        pushRawOid(mainlineQueue, firstParent, 0);
-        walked++;
-        continue;
-      }
-
-      const parentOid = bytesToHex(firstParent);
-      if (missingStop.has(parentOid)) continue;
-      missingStop.add(parentOid);
-      stopCount++;
-      walked++;
+      deletionAllowance = Math.min(deletionAllowance, remaining);
+      compareTreeLevel(
+        commonTrees,
+        commonStart,
+        commonEnd,
+        start === 0,
+        remaining - deletionAllowance
+      );
+      start = end;
+      boundaryStart = boundaryEnd;
+      commonStart = commonEnd;
     }
-
-    log.debug("stream:plan:mainline-enriched", { stopSize: stopCount, walked });
   }
 
-  args.onProgress?.("Selecting objects to send...\n");
-
-  const seenFlags = new Uint8Array(closureIndex.objectCount);
-  const queuedFlags = new Uint8Array(closureIndex.objectCount);
-  const neededFlags = new Uint8Array(closureIndex.objectCount);
-  const missingSeen = new Set<string>();
-  const missingNeeded = new Set<string>();
-  const queue = createLocatedObjectQueue(args.wants.length);
-  const neededPackSlots = { values: new Uint32Array(Math.max(args.wants.length, 16)) };
-  const neededOidIndices = { values: new Uint32Array(Math.max(args.wants.length, 16)) };
-  const neededCount = { value: 0 };
-  let seenCount = 0;
-  let edgeVisits = 0;
-  const duplicateQueueSkips = { value: 0 };
-
-  const buildStats = () =>
-    buildRefClosureStats({
-      closureIndex,
-      queue,
-      seenCount,
-      neededCount: neededCount.value,
-      missingSeen,
-      missingNeeded,
-      edgeVisits,
-      duplicateQueueSkips: duplicateQueueSkips.value,
-    });
-
-  const buildBudgetExceededResult = (
-    reason: "timeout" | "missing-ref-budget"
-  ): RefClosureResult => ({
-    type: "BudgetExceeded",
-    reason,
-    neededOids: buildNeededOids({
-      packs: args.packs,
-      neededPackSlots: neededPackSlots.values,
-      neededOidIndices: neededOidIndices.values,
-      neededCount: neededCount.value,
-      missingNeeded,
-    }),
-    ackOids,
-    stats: buildStats(),
-  });
-
-  for (const want of args.wants) {
-    const normalized = want.toLowerCase();
-    if (!isValidOid(normalized)) {
-      const result = recordMissingOid({
-        oid: normalized,
-        missingSeen,
-        missingNeeded,
-        includeNeeded: true,
-      });
-      if (result === "budget-exceeded") return buildBudgetExceededResult("missing-ref-budget");
-      continue;
-    }
-
-    const rawOid = hexToBytes(normalized);
-    const located = locateObject(args.packs, closureIndex, rawOid, 0);
-    if (!located) {
-      const result = recordMissingOid({
-        oid: normalized,
-        missingSeen,
-        missingNeeded,
-        includeNeeded: true,
-      });
-      if (result === "budget-exceeded") return buildBudgetExceededResult("missing-ref-budget");
-      continue;
-    }
-
-    enqueueLocatedObject(queue, queuedFlags, located, duplicateQueueSkips);
+  const seeds: LocatedObject[] = [];
+  for (const have of args.haves) {
+    if (!isValidOid(have)) continue;
+    const entry = locateObject(packs, hexToBytes(have));
+    if (!entry || flags[entry.packSlot][entry.entryIndex] & ADVERTISED) continue;
+    flags[entry.packSlot][entry.entryIndex] |= ADVERTISED;
+    ackOids.push(have.toLowerCase());
+    seeds.push(entry);
   }
-
+  // Preserve ACK order, but make bounded exploration independent of the order
+  // in which the client happened to advertise its commits.
+  seeds.sort((a, b) => a.packSlot - b.packSlot || a.entryIndex - b.entryIndex);
+  for (const seed of seeds) markCommon(seed);
   log.info("stream:plan:closure-start", {
     wants: args.wants.length,
     haves: args.haves.length,
     ackOids: ackOids.length,
-    indexedObjects: closureIndex.objectCount,
-    stopSet: stopCount,
-    queued: queue.count,
+    indexedObjects: stats.indexedObjects,
   });
 
-  while (queue.cursor < queue.count) {
-    if (Date.now() - startTime > CLOSURE_TIMEOUT_MS) {
-      return buildBudgetExceededResult("timeout");
-    }
-
-    const packSlot = queue.packSlots[queue.cursor]!;
-    const oidIndex = queue.oidIndices[queue.cursor]!;
-    queue.cursor++;
-    const ordinal = closureIndex.packBaseOrdinals[packSlot]! + oidIndex;
-    const located: LocatedObject = { packSlot, oidIndex, ordinal };
-
-    if (seenFlags[located.ordinal]) continue;
-    seenFlags[located.ordinal] = 1;
-    seenCount++;
-
-    if (stopFlags[located.ordinal]) {
-      log.debug("stream:plan:hit-stop", {
-        packKey: args.packs[located.packSlot]!.packKey,
-        oidIndex: located.oidIndex,
-      });
-      continue;
-    }
-
-    addNeededObject(located, neededFlags, neededPackSlots, neededOidIndices, neededCount);
-    let budgetExceeded = false;
-    visitPackRefRawRefsAt(
-      args.packs[located.packSlot]!.refs,
-      located.oidIndex,
-      (rawRefs, start) => {
-        edgeVisits++;
-        if (budgetExceeded) return;
-
-        const refLocated = locateObject(args.packs, closureIndex, rawRefs, start);
-        if (refLocated) {
-          enqueueLocatedObject(queue, queuedFlags, refLocated, duplicateQueueSkips);
-          return;
-        }
-
-        const oid = bytesToHex(rawRefs.subarray(start, start + OID_BYTES));
-        const includeNeeded = !missingStop.has(oid);
-        const result = recordMissingOid({
-          oid,
-          missingSeen,
-          missingNeeded,
-          includeNeeded,
-        });
-        if (result === "budget-exceeded") {
-          budgetExceeded = true;
-          return;
-        }
-
-        if (result === "recorded" && !includeNeeded) {
-          log.debug("stream:plan:hit-stop", { oid });
-        }
+  signal?.throwIfAborted();
+  walkHistory(true);
+  if (!missingLimitExceeded && lateMeeting) {
+    // A rewind or uneven merge can reach a previously expanded wanted node
+    // from the have side. Revisit only the touched graph with those proven
+    // boundaries fixed, so its already-queued ancestors and trees drop out.
+    for (const queue of [history, content]) {
+      for (let index = 0; index < queue.count; index++) {
+        flags[queue.packSlots[index]][queue.entryIndices[index]] &= COMMON;
       }
-    );
-    if (budgetExceeded) {
-      return buildBudgetExceededResult("missing-ref-budget");
+      queue.count = 0;
     }
+    missing.clear();
+    stats.missing = 0;
+    stats.queued = 0;
+    stats.seen = 0;
+    walkHistory(false);
   }
+  if (!missingLimitExceeded) walkContent();
+  if (missingLimitExceeded) {
+    return {
+      type: "BudgetExceeded",
+      reason: "missing-ref-budget",
+      stats,
+    };
+  }
+  for (const oid of missing) return { type: "Missing", oid, stats };
 
-  const stats = buildStats();
+  // Preserve one row per logical OID and hand pack positions directly to the
+  // physical rewrite. It may still need to add bases for self-contained deltas.
+  let write = 0;
+  for (let index = 0; index < history.count; index++) {
+    const entry = history.at(index);
+    if (isCommon(entry)) continue;
+    history.packSlots[write] = entry.packSlot;
+    history.entryIndices[write] = entry.entryIndex;
+    write++;
+  }
+  history.count = write;
+  for (let index = 0; index < content.count; index++) {
+    const entry = content.at(index);
+    if (!isCommon(entry)) history.push(entry);
+  }
+  stats.needed = history.count;
   log.info("stream:plan:closure-complete", {
-    needed: stats.needed,
-    seen: stats.seen,
-    queued: stats.queued,
-    missing: stats.missing,
-    edgeVisits: stats.edgeVisits,
-    duplicateQueueSkips: stats.duplicateQueueSkips,
-    stopSet: stopCount,
+    ...stats,
     ackOids: ackOids.length,
-    timeMs: Date.now() - startTime,
   });
-
-  return {
-    type: "Ready",
-    neededOids: buildNeededOids({
-      packs: args.packs,
-      neededPackSlots: neededPackSlots.values,
-      neededOidIndices: neededOidIndices.values,
-      neededCount: neededCount.value,
-      missingNeeded,
-    }),
-    ackOids,
-    stats,
-  };
+  return { type: "Ready", neededEntries: history, ackOids, stats };
 }

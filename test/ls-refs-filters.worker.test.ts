@@ -1,159 +1,77 @@
 import { it, expect } from "vitest";
-import { env, exports as workerExports } from "cloudflare:workers";
-import { pktLine, delimPkt, flushPkt, concatChunks, encodeGitObject } from "@/worker/git";
-import { uniqueRepoId, runDOWithRetry, toRequestBody } from "./util/test-helpers";
+import { env } from "cloudflare:workers";
+import type { Ref } from "@/worker/do/repo/repoState";
+import { encodeGitObject } from "@/worker/git/core";
+import { buildLsRefsBody, postUploadPack, readUploadPackLines } from "./util/fetch-protocol";
 import { setupRepoForTests } from "./util/repoSeed";
-import { registerTestPack } from "./util/packed-repo";
-import { decodePktLinePayloads } from "./util/fetch-protocol";
+import {
+  registerTestPack,
+  runDOWithRetry,
+  seedPackedRepo,
+  uniqueRepoId,
+} from "./util/test-helpers";
 
-function buildLsRefsBody(args: string[] = []) {
-  const chunks: Uint8Array[] = [];
-  chunks.push(pktLine("command=ls-refs\n"));
-  chunks.push(delimPkt());
-  for (const a of args) chunks.push(pktLine(a + "\n"));
-  chunks.push(flushPkt());
-  return concatChunks(chunks);
-}
-
-it("ls-refs: ref-prefix filters refs and peel adds peeled attribute for annotated tags", async () => {
-  const owner = "o";
-  const repo = uniqueRepoId("r-lsrefs-filters");
-  await setupRepoForTests(env, owner, repo);
-  const repoId = `${owner}/${repo}`;
-
-  // Seed minimal repo to create HEAD -> refs/heads/main
-  const id = env.REPO_DO.idFromName(repoId);
-  const { commitOid } = await runDOWithRetry(
-    () => env.REPO_DO.get(id),
-    async (instance) => instance.seedMinimalRepo()
-  );
-
-  // Create an annotated tag pointing to the commit
-  const tagPayload = new TextEncoder().encode(
-    `object ${commitOid}\n` +
-      `type commit\n` +
-      `tag v1\n` +
-      `tagger You <you@example.com> 0 +0000\n\nmsg\n`
-  );
-  const { oid: tagOid } = await encodeGitObject("tag", tagPayload);
-
-  // Register the annotated tag in a pack (post-closure: no loose objects from push)
-  await registerTestPack({
+it("ls-refs: ref-prefix filters refs and peel adds the annotated tag target only on request", async () => {
+  const { doName } = await setupRepoForTests(env, "o", uniqueRepoId("lsrefs-filters"));
+  const id = env.REPO_DO.idFromName(doName);
+  const { commit, tag } = await seedPackedRepo({
     env,
-    repoId,
+    repoId: doName,
     getStub: () => env.REPO_DO.get(id),
-    packName: `pack-tag-${Date.now()}.pack`,
-    objects: [{ type: "tag" as const, payload: tagPayload }],
   });
-  // Add the tag ref
-  await runDOWithRetry(
-    () => env.REPO_DO.get(id),
-    async (instance) => {
-      const { refs } = await instance.getHeadAndRefs();
-      refs.push({ name: "refs/tags/v1", oid: tagOid });
-      await instance.setRefs(refs);
-    }
-  );
+  const head = `${commit.oid} HEAD symref-target:refs/heads/main\n`;
+  const prefix = "ref-prefix refs/tags/";
 
-  // Ask only for refs/tags/* and request peeling
-  const body = buildLsRefsBody(["ref-prefix refs/tags/", "peel"]);
-  const url = `https://example.com/${owner}/${repo}/git-upload-pack`;
-  const res = await workerExports.default.fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-git-upload-pack-request",
-      "Git-Protocol": "version=2",
-    },
-    body: toRequestBody(body),
-  });
-  expect(res.status).toBe(200);
-  const lines = decodePktLinePayloads(new Uint8Array(await res.arrayBuffer()));
+  const unpeeled = await postUploadPack(doName, buildLsRefsBody([prefix]));
+  expect(await readUploadPackLines(unpeeled)).toEqual([head, `${tag.oid} refs/tags/v1\n`]);
 
-  // HEAD should be first and present
-  expect(lines[0]?.startsWith("unborn HEAD") || lines[0]?.startsWith(commitOid + " HEAD")).toBe(
-    true
-  );
-  // The tag must be listed and include peeled:<commitOid>
-  const tagLine = lines.find((l: string) => l.includes(" refs/tags/v1"));
-  expect(tagLine).toBeDefined();
-  expect(tagLine!.includes(`peeled:${commitOid}`)).toBe(true);
-  // No branch refs (refs/heads/*) beyond HEAD line
-  expect(lines.slice(1).some((l: string) => /\srefs\/heads\//.test(l))).toBe(false);
+  const peeled = await postUploadPack(doName, buildLsRefsBody([prefix, "peel"]));
+  expect(await readUploadPackLines(peeled)).toEqual([
+    head,
+    `${tag.oid} refs/tags/v1 peeled:${commit.oid}\n`,
+  ]);
 });
 
 it("ls-refs: peel resolves many annotated tags stored across multiple packs", async () => {
-  const owner = "o";
-  const repo = uniqueRepoId("r-lsrefs-many-tags");
-  await setupRepoForTests(env, owner, repo);
-  const repoId = `${owner}/${repo}`;
-  const id = env.REPO_DO.idFromName(repoId);
+  const { doName } = await setupRepoForTests(env, "o", uniqueRepoId("lsrefs-many-tags"));
+  const id = env.REPO_DO.idFromName(doName);
   const getStub = () => env.REPO_DO.get(id);
+  const { commitOid } = await runDOWithRetry(getStub, (instance) => instance.seedMinimalRepo());
 
-  const { commitOid } = await runDOWithRetry(getStub, async (instance) =>
-    instance.seedMinimalRepo()
-  );
-
-  const tagCount = 48;
-  const refs: { name: string; oid: string }[] = [];
-  const firstPackObjects: Array<{ type: "tag"; payload: Uint8Array }> = [];
-  const secondPackObjects: Array<{ type: "tag"; payload: Uint8Array }> = [];
-
-  for (let index = 0; index < tagCount; index++) {
+  const refs: Ref[] = [];
+  const tags: Array<{ type: "tag"; payload: Uint8Array }> = [];
+  for (let index = 0; index < 48; index++) {
     const tagName = `v${index.toString().padStart(2, "0")}`;
-    const tagPayload = new TextEncoder().encode(
+    const payload = new TextEncoder().encode(
       `object ${commitOid}\n` +
         `type commit\n` +
         `tag ${tagName}\n` +
         `tagger You <you@example.com> 0 +0000\n\nmsg ${tagName}\n`
     );
-    const { oid } = await encodeGitObject("tag", tagPayload);
+    const { oid } = await encodeGitObject("tag", payload);
     refs.push({ name: `refs/tags/${tagName}`, oid });
-    const object = { type: "tag" as const, payload: tagPayload };
-    if (index < tagCount / 2) {
-      firstPackObjects.push(object);
-    } else {
-      secondPackObjects.push(object);
-    }
+    tags.push({ type: "tag", payload });
   }
 
-  await registerTestPack({
-    env,
-    repoId,
-    getStub,
-    packName: `pack-tags-a-${Date.now()}.pack`,
-    objects: firstPackObjects,
-  });
-  await registerTestPack({
-    env,
-    repoId,
-    getStub,
-    packName: `pack-tags-b-${Date.now()}.pack`,
-    objects: secondPackObjects,
-  });
+  for (const [index, objects] of [tags.slice(0, 24), tags.slice(24)].entries()) {
+    await registerTestPack({
+      env,
+      repoId: doName,
+      getStub,
+      packName: `pack-tags-${index}.pack`,
+      objects,
+    });
+  }
 
   await runDOWithRetry(getStub, async (instance) => {
     const current = await instance.getHeadAndRefs();
     await instance.setRefs([...current.refs, ...refs]);
   });
 
-  const url = `https://example.com/${owner}/${repo}/git-upload-pack`;
-  const res = await workerExports.default.fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-git-upload-pack-request",
-      "Git-Protocol": "version=2",
-    },
-    body: toRequestBody(buildLsRefsBody(["ref-prefix refs/tags/", "peel"])),
-  });
-  expect(res.status).toBe(200);
-
-  const lines = decodePktLinePayloads(new Uint8Array(await res.arrayBuffer()));
-  const tagLines = lines.filter((line) => line.includes(" refs/tags/"));
-  expect(tagLines.length).toBe(tagCount);
-  for (let index = 0; index < tagCount; index++) {
-    const tagName = `refs/tags/v${index.toString().padStart(2, "0")}`;
-    const line = tagLines.find((candidate) => candidate.includes(` ${tagName}`));
-    expect(line, `missing ${tagName}`).toBeDefined();
-    expect(line?.includes(`peeled:${commitOid}`), `missing peeled attr for ${tagName}`).toBe(true);
-  }
+  const body = buildLsRefsBody(["ref-prefix refs/tags/", "peel"]);
+  const response = await postUploadPack(doName, body);
+  expect(await readUploadPackLines(response)).toEqual([
+    `${commitOid} HEAD symref-target:refs/heads/main\n`,
+    ...refs.map(({ name, oid }) => `${oid} ${name} peeled:${commitOid}\n`),
+  ]);
 });

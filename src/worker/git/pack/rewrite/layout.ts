@@ -3,7 +3,7 @@ import type { Logger } from "@/worker/common/logger";
 
 import { BinaryHeap } from "@/worker/common";
 import { ofsDeltaDistanceLength } from "../packMeta";
-import { HEADER_STABILITY_CAP, type SelectionTable } from "./shared";
+import { compareSelectionSlots, type SelectionTable } from "./shared";
 
 export function canPassthroughSinglePack(
   snapshot: OrderedPackSnapshot,
@@ -26,44 +26,42 @@ export function canPassthroughSinglePack(
 export function buildOutputOrder(table: SelectionTable, log: Logger): boolean {
   const n = table.count;
 
-  // Build dependency graph using linked-list arrays (same pattern as
-  // src/worker/git/pack/indexer/resolve/dependencies.ts)
-  const indegree = new Uint8Array(n);
+  // Each delta has exactly one physical base. Its children become ready as
+  // soon as that base is emitted, so the lists need no per-entry counters.
   const childHead = new Int32Array(n).fill(-1);
   const childNext = new Int32Array(n).fill(-1);
+  const roots: number[] = [];
 
   for (let sel = 0; sel < n; sel++) {
     const base = table.baseSlots[sel];
-    if (base < 0) continue;
-    indegree[sel]++;
+    if (base < 0) {
+      roots.push(sel);
+      continue;
+    }
     childNext[sel] = childHead[base];
     childHead[base] = sel;
   }
 
-  // Min-heap comparing (packSlots, offsets) for stable tie-breaking.
-  // Reuses the generic BinaryHeap from src/worker/common/heap.ts.
-  const cmp = (a: number, b: number) => {
-    const packDiff = table.packSlots[a] - table.packSlots[b];
-    if (packDiff !== 0) return packDiff;
-    return table.offsets[a] - table.offsets[b];
-  };
-  const roots: number[] = [];
-  for (let sel = 0; sel < n; sel++) {
-    if (indegree[sel] === 0) roots.push(sel);
-  }
-  const heap = new BinaryHeap<number>(cmp, roots);
+  // A base in an older pack can unlock a delta behind the current read
+  // position. Jumping there immediately can reload a large R2 window for
+  // each child. Group those children into the next forward sweep. Both
+  // queues contain only entries whose bases have already been emitted.
+  const compare = (left: number, right: number) => compareSelectionSlots(table, left, right);
+  let ready = new BinaryHeap<number>(compare, roots);
+  let deferred = new BinaryHeap<number>(compare);
 
   let cursor = 0;
-  while (!heap.isEmpty()) {
-    const sel = heap.pop()!;
+  while (!ready.isEmpty()) {
+    const sel = ready.pop()!;
     table.outputOrder[cursor++] = sel;
 
     let child = childHead[sel];
     while (child >= 0) {
-      indegree[child]--;
-      if (indegree[child] === 0) heap.push(child);
+      if (compare(child, sel) < 0) deferred.push(child);
+      else ready.push(child);
       child = childNext[child];
     }
+    if (ready.isEmpty()) [ready, deferred] = [deferred, ready];
   }
 
   if (cursor !== n) {
@@ -74,66 +72,34 @@ export function buildOutputOrder(table: SelectionTable, log: Logger): boolean {
 }
 
 /**
- * Computes output header lengths and offsets, iterating until OFS_DELTA
- * distance varints stabilize. Returns false on convergence failure.
+ * OFS_DELTA measures from the start of the delta to the start of its base.
+ * In topological order both offsets are known before sizing this header.
+ * Even when a distance crosses a varint boundary, only later entries move.
  */
-export function computeHeaderLengths(table: SelectionTable, log: Logger): boolean {
-  const n = table.count;
-
-  // Seed initial output header lengths
-  for (let i = 0; i < n; i++) {
+export function computeOutputOffsets(table: SelectionTable, log: Logger): boolean {
+  let cursor = 12; // PACK header
+  for (let i = 0; i < table.count; i++) {
     const sel = table.outputOrder[i];
-    const svLen = table.sizeVarLens[sel];
-    const type = table.typeCodes[sel];
-
-    if (type === 6) {
-      // Initial estimate using the original source-pack OFS distance
+    table.outputOffsets[sel] = cursor;
+    let headerLength = table.sizeVarLens[sel];
+    if (table.typeCodes[sel] === 6) {
       const base = table.baseSlots[sel];
-      table.outputHeaderLens[sel] =
-        svLen + ofsDeltaDistanceLength(table.offsets[sel] - table.offsets[base]);
-    } else if (type === 7) {
-      table.outputHeaderLens[sel] = svLen + 20;
-    } else {
-      table.outputHeaderLens[sel] = svLen;
-    }
-  }
-
-  for (let iteration = 0; iteration < HEADER_STABILITY_CAP; iteration++) {
-    // Compute cumulative output offsets (12-byte PACK header)
-    let cursor = 12;
-    for (let i = 0; i < n; i++) {
-      const sel = table.outputOrder[i];
-      table.outputOffsets[sel] = cursor;
-      cursor += table.outputHeaderLens[sel] + table.payloadLens[sel];
-    }
-
-    // Recompute OFS_DELTA distances with new output offsets
-    let changed = false;
-    for (let i = 0; i < n; i++) {
-      const sel = table.outputOrder[i];
-      if (table.typeCodes[sel] !== 6) continue;
-
-      const base = table.baseSlots[sel];
-      if (base < 0) continue;
-
-      const distance = table.outputOffsets[sel] - table.outputOffsets[base];
-      const nextLen = table.sizeVarLens[sel] + ofsDeltaDistanceLength(distance);
-      if (nextLen !== table.outputHeaderLens[sel]) {
-        table.outputHeaderLens[sel] = nextLen;
-        changed = true;
-      }
-    }
-
-    if (!changed) {
-      // The 5-byte sizeVarBuf and 32-bit OFS distance encoding assume < 4 GiB.
-      if (cursor > 0xffff_ffff) {
-        log.warn("rewrite:output-pack-exceeds-32bit", { totalBytes: cursor });
+      const baseOffset = table.outputOffsets[base];
+      if (!baseOffset || baseOffset >= cursor) {
+        log.warn("rewrite:invalid-output-base", { sel, base, baseOffset, cursor });
         return false;
       }
-      return true;
+      headerLength += ofsDeltaDistanceLength(cursor - baseOffset);
+    } else if (table.typeCodes[sel] === 7) {
+      headerLength += 20; // REF_DELTA stores the raw base OID.
+    }
+
+    cursor += headerLength + table.payloadLens[sel];
+    // The indexer and OFS distance encoder require 32-bit offsets.
+    if (cursor > 0xffff_ffff) {
+      log.warn("rewrite:output-pack-exceeds-32bit", { totalBytes: cursor });
+      return false;
     }
   }
-
-  log.warn("rewrite:header-lengths-did-not-converge", { selected: n });
-  return false;
+  return true;
 }

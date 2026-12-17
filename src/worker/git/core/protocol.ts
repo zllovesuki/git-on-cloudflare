@@ -2,9 +2,16 @@ import type { CacheContext } from "@/worker/cache";
 
 import { pktLine, flushPkt, concatChunks, decodePktLines } from "./pktline";
 import { asBodyInit } from "@/worker/common/webtypes";
-import { getRepoStub } from "@/worker/common/stub";
 import { responseCacheControl } from "@/worker/cache/policy";
-import { getLimiter } from "@/worker/git/operations/limits";
+import { getHeadAndRefs } from "../operations/read/refs";
+import type { Ref } from "../operations/types";
+
+export function refsUnavailableResponse(): Response {
+  return new Response("Repository refs unavailable. Please retry.\n", {
+    status: 503,
+    headers: { "Retry-After": "5", "Cache-Control": "no-store" },
+  });
+}
 
 /**
  * Generates a Git capability advertisement response.
@@ -46,14 +53,12 @@ export async function capabilityAdvertisement(
   // git-receive-pack uses v0-style advertisement of refs with capabilities on first line.
   // Query the repo DO for current refs so clients include the correct old OID,
   // enabling non-fast-forward (force) pushes when desired.
-  let refs: { name: string; oid: string }[] = [];
+  let refs: Ref[] = [];
   if (repoId) {
-    try {
-      const stub = getRepoStub(env, repoId);
-      const limiter = getLimiter(cacheCtx);
-      const data = await limiter.run("do:caps-list-refs", () => stub.listRefs());
-      if (Array.isArray(data)) refs = data as { name: string; oid: string }[];
-    } catch {}
+    // An unavailable repository must not look like an empty initial push.
+    const snapshot = await getHeadAndRefs(env, repoId, cacheCtx).catch(() => null);
+    if (!snapshot) return refsUnavailableResponse();
+    refs = snapshot.refs;
   }
   const caps = [
     "report-status",
@@ -101,30 +106,26 @@ export async function capabilityAdvertisement(
  */
 export function parseV2Command(body: Uint8Array): { command: string; args: string[] } {
   const items = decodePktLines(body);
-  let command = "";
-  const args: string[] = [];
-  if (items.length > 0) {
-    let beforeDelim = true;
-    for (const it of items) {
-      if (it.type === "delim") {
-        beforeDelim = false;
-        continue;
-      }
-      if (it.type !== "line") continue;
-      const text = it.text.replace(/\r?\n$/, "");
-      if (beforeDelim) {
-        if (text.startsWith("command=")) {
-          command = text.slice("command=".length);
-        }
-      } else {
-        args.push(text);
-      }
-    }
+  const first = items[0];
+  if (
+    first?.type !== "line" ||
+    !first.text.startsWith("command=") ||
+    items.at(-1)?.type !== "flush"
+  ) {
+    return { command: "", args: [] };
   }
-  if (!command) {
-    const text = new TextDecoder().decode(body);
-    const m = text.match(/command=([a-z-]+)/);
-    command = m ? m[1] : "";
+  const command = first.text.slice("command=".length).trimEnd();
+  const args: string[] = [];
+  let inArguments = false;
+  for (let index = 1; index < items.length - 1; index++) {
+    const item = items[index];
+    if (item.type === "delim" && !inArguments) {
+      inArguments = true;
+    } else if (item.type !== "line") {
+      return { command: "", args: [] };
+    } else if (inArguments) {
+      args.push(item.text.replace(/\r?\n$/, ""));
+    }
   }
   return { command, args };
 }

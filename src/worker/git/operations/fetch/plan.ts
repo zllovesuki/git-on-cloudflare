@@ -1,37 +1,61 @@
 import type { CacheContext } from "@/worker/cache";
 import type { Logger } from "@/worker/common/logger";
 import type { SnapshotLoadResult } from "@/worker/git/pack/snapshot";
-import type { OrderedPackSnapshot, ServeUploadPackPlan, UploadPackPlan } from "./types";
-import type { PackRefSnapshotEntry, PackRefSnapshotLoadResult } from "@/worker/git/pack/refIndex";
+import type { OrderedPackSnapshot, ServeUploadPackPlan } from "./types";
+import type { PackRefSnapshotEntry } from "@/worker/git/pack/refIndex";
 
-import { createLogger } from "@/worker/common";
-import { buildInitialCloneNeeded, loadOrderedPackSnapshot } from "@/worker/git/pack/snapshot";
+import { createLogger, isValidOid } from "@/worker/common";
+import { findFirstPackedObjectCandidate } from "@/worker/git/object-store/candidates";
+import {
+  extendPackSnapshot,
+  loadOrderedPackSnapshot,
+  selectUniquePackEntries,
+} from "@/worker/git/pack/snapshot";
 import { getDoIdFromPath } from "@/worker/keys";
-import { findCommonHaves } from "../closure";
+import { readReachabilityBitmap, rememberReachabilityBitmap } from "./bitmaps";
 import { computeNeededFromPackRefs } from "./refClosure";
 import { loadPackRefView } from "@/worker/git/pack/refIndex";
 
-export class FetchPlanRetryError extends Error {
-  readonly reason: "missing-ref-index" | "closure-budget-exceeded";
-  readonly retryAfterSeconds: number;
+type FetchPlanRetryReason =
+  | "missing-ref-index"
+  | "snapshot-missing-idx"
+  | "closure-budget-exceeded"
+  | "missing-referenced-object";
 
-  constructor(reason: "missing-ref-index" | "closure-budget-exceeded") {
+export class FetchPlanRetryError extends Error {
+  readonly retryAfterSeconds = 10;
+
+  constructor(readonly reason: FetchPlanRetryReason) {
     super(reason);
     this.name = "FetchPlanRetryError";
-    this.reason = reason;
-    this.retryAfterSeconds = 10;
   }
+}
+
+export class FetchWantError extends Error {
+  constructor(readonly oid: string) {
+    super(`upload-pack: not our ref ${oid}`);
+    this.name = "FetchWantError";
+  }
+}
+
+// A v2 want can name a commit, tag, tree, or blob. Check the actual snapshot
+// even for legacy clones, where the index union would otherwise hide a miss.
+function firstUnknownWant(snapshot: OrderedPackSnapshot, wants: string[]): string | undefined {
+  return wants.find(
+    (oid) => !isValidOid(oid) || !findFirstPackedObjectCandidate(snapshot.packs, oid)
+  );
 }
 
 export async function loadUploadPackSnapshot(
   env: Env,
   repoId: string,
-  cacheCtx?: CacheContext
+  cacheCtx?: CacheContext,
+  incremental = false
 ): Promise<SnapshotLoadResult> {
   // Snapshot readiness stays outside the streaming response so callers can
   // still convert "not ready" into an HTTP retry signal before headers commit.
   const log = createLogger(env.LOG_LEVEL, { service: "StreamPlan", repoId });
-  const snapshotLoad = await loadOrderedPackSnapshot(env, repoId, cacheCtx, log);
+  const snapshotLoad = await loadOrderedPackSnapshot(env, repoId, cacheCtx, log, incremental);
   if (snapshotLoad.type === "RepositoryNotReady") {
     log.warn("stream:plan:repository-not-ready", { reason: snapshotLoad.reason });
   }
@@ -82,179 +106,132 @@ function schedulePackRefBackfill(args: {
   }
 }
 
-export async function loadPackRefSnapshot(
-  env: Env,
-  repoId: string,
-  snapshot: OrderedPackSnapshot,
-  cacheCtx?: CacheContext
-): Promise<PackRefSnapshotLoadResult> {
-  const log = createLogger(env.LOG_LEVEL, { service: "StreamPlan", repoId });
-  const packs: PackRefSnapshotEntry[] = [];
-  const missing: Array<{
-    packKey: string;
-    packBytes: number;
-    reason: "missing" | "corrupt" | "stale";
-    detail?: string;
-  }> = [];
-
-  for (const pack of snapshot.packs) {
-    const load = await loadPackRefView(env, pack.packKey, pack.idx, cacheCtx);
-    if (load.type === "Ready") {
-      packs.push({
-        packKey: pack.packKey,
-        packBytes: pack.packBytes,
-        idx: pack.idx,
-        refs: load.view,
-      });
-      continue;
-    }
-
-    const reason = load.type === "Missing" ? "missing" : load.kind;
-    const detail = load.type === "Invalid" ? load.reason : undefined;
-    missing.push({
-      packKey: pack.packKey,
-      packBytes: pack.packBytes,
-      reason,
-      detail,
-    });
-    log.warn("stream:fetch:ref-index-missing", {
-      packKey: pack.packKey,
-      reason,
-      detail,
-    });
-    schedulePackRefBackfill({
-      env,
-      repoId,
-      packKey: pack.packKey,
-      cacheCtx,
-      log,
-      reason,
-    });
-  }
-
-  log.info("stream:plan:ref-snapshot", {
-    packs: snapshot.packs.length,
-    loaded: packs.length,
-    missing: missing.length,
-  });
-
-  if (missing.length > 0) {
-    return { type: "Missing", packs: missing };
-  }
-
-  return { type: "Ready", packs };
-}
-
 export async function buildServeUploadPackPlan(
   env: Env,
   repoId: string,
-  snapshot: OrderedPackSnapshot,
+  initial: OrderedPackSnapshot,
   wants: string[],
   haves: string[],
   signal?: AbortSignal,
-  cacheCtx?: CacheContext,
-  onProgress?: (message: string) => void
+  cacheCtx?: CacheContext
 ): Promise<ServeUploadPackPlan> {
   const log = createLogger(env.LOG_LEVEL, { service: "StreamPlan", repoId });
 
-  if (haves.length === 0) {
-    onProgress?.("Selecting objects to send...\n");
-    const neededOids = buildInitialCloneNeeded(snapshot);
-    log.info("stream:plan:init-clone", {
-      packs: snapshot.packs.length,
-      needed: neededOids.length,
+  let snapshot = initial;
+  const packs: PackRefSnapshotEntry[] = [];
+  // Resolve against an ordered prefix. Appending older packs cannot displace
+  // an existing logical owner. A complete walk may ignore unknown haves, but
+  // never a missing want or required edge. Double the prefix on a miss so
+  // even a long history does not restart the walk once per pack.
+  while (true) {
+    signal?.throwIfAborted();
+    const unknown = firstUnknownWant(snapshot, wants);
+    if (unknown !== undefined) {
+      if (!snapshot.remaining?.length) throw new FetchWantError(unknown);
+    } else {
+      const plan = await planKnownWants(snapshot);
+      if (plan) return plan;
+    }
+    log.debug("stream:plan:extend-snapshot", {
+      loaded: snapshot.packs.length,
+      remaining: snapshot.remaining?.length,
+      unknown,
     });
+    const extended = await extendPackSnapshot(
+      env,
+      snapshot,
+      cacheCtx,
+      log,
+      snapshot.packs.length,
+      signal
+    );
+    if (extended.type !== "Ready") throw new FetchPlanRetryError("snapshot-missing-idx");
+    snapshot = extended.snapshot;
+  }
+
+  async function planKnownWants(
+    snapshot: OrderedPackSnapshot
+  ): Promise<ServeUploadPackPlan | undefined> {
+    const complete = !snapshot.remaining?.length;
+    if (complete) {
+      const neededEntries = readReachabilityBitmap(snapshot, wants, haves);
+      if (neededEntries) {
+        log.info("stream:plan:bitmap-hit", {
+          packs: snapshot.packs.length,
+          needed: neededEntries.count,
+        });
+        return { type: "Serve", repoId, snapshot, neededEntries, cacheCtx };
+      }
+    }
+    // Read each graph once, even when we extend the catalog several times.
+    // Backfill all missing or damaged sidecars in the loaded prefix together.
+    let missing = 0;
+    let invalid = false;
+    for (let slot = packs.length; slot < snapshot.packs.length; slot++) {
+      signal?.throwIfAborted();
+      const pack = snapshot.packs[slot];
+      const { packKey, idx } = pack;
+      const load = await loadPackRefView(env, packKey, idx, cacheCtx, signal);
+      if (load.type === "Ready") {
+        packs.push({ ...pack, refs: load.view });
+        continue;
+      }
+      missing++;
+      if (load.type === "Invalid") invalid = true;
+      const reason = load.type === "Missing" ? "missing" : load.kind;
+      log.warn("stream:fetch:ref-index-missing", { packKey, reason, detail: load.reason });
+      schedulePackRefBackfill({ env, repoId, packKey, cacheCtx, log, reason });
+    }
+    signal?.throwIfAborted();
+    log.debug("stream:plan:ref-snapshot", { loaded: packs.length, missing });
+    if (missing) {
+      // Legacy clones can use the complete index union while missing graphs
+      // are rebuilt. Never do this for a corrupt graph or an incremental fetch.
+      if (!complete || haves.length || invalid) throw new FetchPlanRetryError("missing-ref-index");
+      const neededEntries = selectUniquePackEntries(snapshot.packs);
+      log.info("stream:plan:legacy-clone", {
+        packs: snapshot.packs.length,
+        missing,
+        needed: neededEntries.count,
+      });
+      return { type: "Serve", repoId, snapshot, neededEntries, cacheCtx };
+    }
+
+    const closure = computeNeededFromPackRefs({
+      logLevel: env.LOG_LEVEL,
+      repoId,
+      packs,
+      wants,
+      haves,
+      signal,
+    });
+    if (closure.type === "Missing") {
+      if (!complete) return undefined;
+      log.warn("stream:plan:missing-referenced-object", { oid: closure.oid, ...closure.stats });
+      throw new FetchPlanRetryError("missing-referenced-object");
+    }
+    if (closure.type === "BudgetExceeded") {
+      if (!complete) return undefined;
+      log.warn("stream:plan:closure-budget-exceeded", {
+        reason: closure.reason,
+        ...closure.stats,
+      });
+      throw new FetchPlanRetryError("closure-budget-exceeded");
+    }
+
+    if (complete) rememberReachabilityBitmap(snapshot, wants, haves, closure.neededEntries);
+    log.info("stream:plan:serve", {
+      packs: snapshot.packs.length,
+      needed: closure.neededEntries.count,
+      commonHaves: closure.ackOids.length,
+    });
+
     return {
       type: "Serve",
       repoId,
       snapshot,
-      neededOids,
-      ackOids: [],
-      signal,
+      neededEntries: closure.neededEntries,
       cacheCtx,
     };
   }
-
-  const refSnapshot = await loadPackRefSnapshot(env, repoId, snapshot, cacheCtx);
-  if (refSnapshot.type === "Missing") {
-    throw new FetchPlanRetryError("missing-ref-index");
-  }
-
-  const closure = await computeNeededFromPackRefs({
-    logLevel: env.LOG_LEVEL,
-    repoId,
-    packs: refSnapshot.packs,
-    wants,
-    haves,
-    onProgress,
-  });
-  if (closure.type === "BudgetExceeded") {
-    log.warn("stream:plan:closure-budget-exceeded", {
-      reason: closure.reason,
-      needed: closure.neededOids.length,
-      seen: closure.stats.seen,
-      queued: closure.stats.queued,
-      missing: closure.stats.missing,
-      edgeVisits: closure.stats.edgeVisits,
-      duplicateQueueSkips: closure.stats.duplicateQueueSkips,
-    });
-    throw new FetchPlanRetryError("closure-budget-exceeded");
-  }
-  const neededOids = closure.neededOids;
-
-  log.info("stream:plan:serve", {
-    packs: snapshot.packs.length,
-    needed: neededOids.length,
-    ackOids: 0,
-  });
-
-  return {
-    type: "Serve",
-    repoId,
-    snapshot,
-    neededOids,
-    ackOids: [],
-    signal,
-    cacheCtx,
-  };
-}
-
-export async function planUploadPack(
-  env: Env,
-  repoId: string,
-  wants: string[],
-  haves: string[],
-  done: boolean,
-  signal?: AbortSignal,
-  cacheCtx?: CacheContext
-): Promise<UploadPackPlan> {
-  const snapshotLoad = await loadUploadPackSnapshot(env, repoId, cacheCtx);
-  if (snapshotLoad.type === "RepositoryNotReady") {
-    return { type: "RepositoryNotReady" };
-  }
-
-  if (!done) {
-    const ackOids = haves.length > 0 ? await findCommonHaves(env, repoId, haves, cacheCtx) : [];
-    return {
-      type: "Serve",
-      repoId,
-      snapshot: snapshotLoad.snapshot,
-      neededOids: [],
-      ackOids,
-      signal,
-      cacheCtx,
-    };
-  }
-
-  const servePlan = await buildServeUploadPackPlan(
-    env,
-    repoId,
-    snapshotLoad.snapshot,
-    wants,
-    haves,
-    signal,
-    cacheCtx
-  );
-
-  return servePlan;
 }

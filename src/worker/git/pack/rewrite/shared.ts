@@ -1,6 +1,6 @@
 import type {
-  OrderedPackSnapshot,
   OrderedPackSnapshotEntry,
+  SelectedPackEntries,
 } from "@/worker/git/operations/fetch/types";
 import type { Logger } from "@/worker/common/logger";
 import type { Limiter } from "@/worker/git/operations/limits";
@@ -8,7 +8,7 @@ import type { IdxView } from "@/worker/git/object-store/types";
 import type { PackHeaderEx } from "../packMeta";
 
 import { createLogger } from "@/worker/common";
-import { findFirstPackedObjectCandidate, getNextOffsetByIndex } from "@/worker/git/object-store";
+import { getNextOffsetByIndex } from "@/worker/git/object-store";
 import { SequentialReader } from "@/worker/git/pack/indexer/resolve/reader";
 import { readPackHeaderExFromBuf, readPackRange } from "../packMeta";
 
@@ -16,7 +16,7 @@ export const HEADER_READ_BYTES = 128;
 export const DEFAULT_CHUNK_SIZE = 4_194_304;
 export const WHOLE_PACK_MAX_BYTES = 8 * 1024 * 1024;
 export const WHOLE_PACK_TOTAL_BUDGET = 32 * 1024 * 1024;
-export const HEADER_STABILITY_CAP = 16;
+const RANGE_WINDOW_TOTAL_BUDGET = 32 * 1024 * 1024;
 
 export type RewriteFailure = {
   reason: string;
@@ -30,10 +30,14 @@ export type RewriteFailureRecorder = {
 
 export type RewriteOptions = {
   signal?: AbortSignal;
-  limiter?: Limiter;
-  countSubrequest?: (n?: number) => boolean | void;
+  /** Compaction accepts OFS bases. A fetch client has to request them explicitly. */
+  allowOfsDelta?: boolean;
+  limiter: Limiter;
+  countSubrequest: (n?: number) => boolean | void;
   onProgress?: (msg: string) => void;
   failure?: RewriteFailureRecorder;
+  /** Compaction makes non-source packs available in catalog order only when needed. */
+  loadNextFallbackPack?: () => Promise<OrderedPackSnapshotEntry | undefined>;
 };
 
 /**
@@ -42,15 +46,13 @@ export type RewriteOptions = {
  *
  * Every field is indexed by a selection slot (`sel`). The table grows on
  * demand when delta-base chasing discovers bases beyond the initial
- * `neededOids` set.
+ * selected positions. Pack slots must represent the full active catalog even
+ * when compaction has left hundreds of large packs in place.
  */
-export interface SelectionTable {
-  count: number;
+export interface SelectionTable extends SelectedPackEntries {
   capacity: number;
 
-  /* identity — set during resolve */
-  packSlots: Uint8Array;
-  entryIndices: Uint32Array;
+  /* Physical source spans follow the pack slots and entry indices. */
   offsets: Float64Array;
   nextOffsets: Float64Array;
   oidsRaw: Uint8Array; // capacity * 20, selected object OIDs
@@ -64,14 +66,12 @@ export interface SelectionTable {
 
   /* delta relationships */
   baseSlots: Int32Array; // sel of base, -1 = non-delta
-  baseOidRaw: Uint8Array | null; // lazy; capacity * 20, for REF_DELTA
   queuedForHeader: Uint8Array; // 1 = already queued for header read
   ofsPinned: Uint8Array; // 1 = exact pack position is required by an OFS_DELTA child
   syntheticPayloads: Array<Uint8Array | undefined>; // compressed full-object payloads by sel
 
-  /* output layout — set during convergence / topology sort */
+  /* Output layout, assigned once in base-before-delta order. */
   outputOffsets: Float64Array;
-  outputHeaderLens: Uint16Array;
   outputOrder: Uint32Array; // topology-sorted selection indices
 }
 
@@ -79,7 +79,7 @@ export function allocateSelectionTable(capacity: number): SelectionTable {
   return {
     count: 0,
     capacity,
-    packSlots: new Uint8Array(capacity),
+    packSlots: new Uint32Array(capacity),
     entryIndices: new Uint32Array(capacity),
     offsets: new Float64Array(capacity),
     nextOffsets: new Float64Array(capacity),
@@ -90,12 +90,10 @@ export function allocateSelectionTable(capacity: number): SelectionTable {
     sizeVarBuf: new Uint8Array(capacity * 5),
     sizeVarLens: new Uint8Array(capacity),
     baseSlots: new Int32Array(capacity).fill(-1),
-    baseOidRaw: null, // allocated lazily on first REF_DELTA
     queuedForHeader: new Uint8Array(capacity),
     ofsPinned: new Uint8Array(capacity),
     syntheticPayloads: new Array<Uint8Array | undefined>(capacity),
     outputOffsets: new Float64Array(capacity),
-    outputHeaderLens: new Uint16Array(capacity),
     outputOrder: new Uint32Array(capacity),
   };
 }
@@ -114,7 +112,7 @@ export function growSelectionTable(table: SelectionTable): void {
     return arr;
   }
 
-  table.packSlots = grow(table.packSlots, Uint8Array, next);
+  table.packSlots = grow(table.packSlots, Uint32Array, next);
   table.entryIndices = grow(table.entryIndices, Uint32Array, next);
   table.offsets = grow(table.offsets, Float64Array, next);
   table.nextOffsets = grow(table.nextOffsets, Float64Array, next);
@@ -123,7 +121,6 @@ export function growSelectionTable(table: SelectionTable): void {
   table.payloadLens = grow(table.payloadLens, Float64Array, next);
   table.sizeVarLens = grow(table.sizeVarLens, Uint8Array, next);
   table.outputOffsets = grow(table.outputOffsets, Float64Array, next);
-  table.outputHeaderLens = grow(table.outputHeaderLens, Uint16Array, next);
   table.outputOrder = grow(table.outputOrder, Uint32Array, next);
 
   table.queuedForHeader = grow(table.queuedForHeader, Uint8Array, next);
@@ -143,13 +140,6 @@ export function growSelectionTable(table: SelectionTable): void {
   const oldBaseSlots = table.baseSlots;
   table.baseSlots = new Int32Array(next).fill(-1);
   table.baseSlots.set(oldBaseSlots);
-
-  // baseOidRaw: grow only if already allocated
-  if (table.baseOidRaw) {
-    const oldRaw = table.baseOidRaw;
-    table.baseOidRaw = new Uint8Array(next * 20);
-    table.baseOidRaw.set(oldRaw);
-  }
 
   table.capacity = next;
 }
@@ -189,14 +179,12 @@ export function setSelectionEntryIdentity(
 export function storeSelectionHeader(
   table: SelectionTable,
   sel: number,
-  offset: number,
-  nextOffset: number,
   header: PackHeaderEx
 ): boolean {
   table.typeCodes[sel] = header.type;
   table.headerLens[sel] = header.headerLen;
 
-  const payloadLength = nextOffset - offset - header.headerLen;
+  const payloadLength = table.nextOffsets[sel] - table.offsets[sel] - header.headerLen;
   if (payloadLength < 0) {
     return false;
   }
@@ -261,12 +249,10 @@ type CopySelectionRowOptions = {
 /**
  * Copy all planner-phase row fields from one selection slot to another.
  *
- * This intentionally excludes layout outputs (`outputOffsets`,
- * `outputHeaderLens`, `outputOrder`) because every row rewrite happens before
- * topology and output sizing run.
+ * Layout is assigned only after redirects have been resolved, so the output
+ * offsets and order need no copying.
  *
- * `baseSlots` and `baseOidRaw` move with the row because they are part of the
- * row's resolved delta wiring, not derived output state. Callers that need
+ * `baseSlots` moves with the row as part of its resolved delta wiring. Callers that need
  * extra semantics such as queue clearing or OFS pin merging still apply those
  * adjustments explicitly after the copy.
  */
@@ -294,13 +280,6 @@ export function copySelectionRow(
     ? targetPinned
     : table.ofsPinned[sourceSel];
   table.syntheticPayloads[targetSel] = table.syntheticPayloads[sourceSel];
-
-  if (table.baseOidRaw) {
-    table.baseOidRaw.set(
-      table.baseOidRaw.subarray(sourceSel * 20, sourceSel * 20 + 20),
-      targetSel * 20
-    );
-  }
 }
 
 export function recordRewriteFailure(
@@ -342,23 +321,16 @@ export function countRewriteSubrequest(
   return withinBudget;
 }
 
-function getRequiredLimiter(options?: RewriteOptions): Limiter {
-  if (!options?.limiter) {
-    throw new Error("rewrite: limiter required");
-  }
-  return options.limiter;
-}
-
 async function loadWholePack(
   env: Env,
   pack: OrderedPackSnapshotEntry,
   log: Logger,
   warnedFlags: Set<string>,
-  options?: RewriteOptions
+  options: RewriteOptions
 ): Promise<Uint8Array | undefined> {
   return await readPackRange(env, pack.packKey, 0, pack.packBytes, {
-    limiter: getRequiredLimiter(options),
-    signal: options?.signal,
+    limiter: options.limiter,
+    signal: options.signal,
     countSubrequest: (n?: number) =>
       countRewriteSubrequest(
         log,
@@ -371,35 +343,11 @@ async function loadWholePack(
   });
 }
 
-function createPackReadState(
-  env: Env,
-  pack: OrderedPackSnapshotEntry,
-  log: Logger,
-  warnedFlags: Set<string>,
-  options?: RewriteOptions
-): PackReadState {
-  const readerLog = createLogger(env.LOG_LEVEL, { service: "RewritePackReader" });
-  return {
-    pack,
-    reader: new SequentialReader(
-      env,
-      pack.packKey,
-      pack.packBytes,
-      DEFAULT_CHUNK_SIZE,
-      getRequiredLimiter(options),
-      (n?: number) =>
-        countRewriteSubrequest(
-          log,
-          warnedFlags,
-          options,
-          `rewrite-range:${pack.packKey}`,
-          { op: "r2:get-range", packKey: pack.packKey },
-          n
-        ),
-      readerLog,
-      options?.signal
-    ),
-  };
+function rangeWindowBytes(readers: number): number {
+  // Round up to a power of two so adding a pack rarely resizes existing
+  // windows. Alternating among packs can then reuse one window per pack.
+  const slots = 2 ** Math.ceil(Math.log2(Math.max(1, readers)));
+  return Math.min(DEFAULT_CHUNK_SIZE, Math.max(1, RANGE_WINDOW_TOTAL_BUDGET / slots));
 }
 
 export async function ensurePackReadState(
@@ -409,21 +357,57 @@ export async function ensurePackReadState(
   readerStates: Map<number, PackReadState>,
   log: Logger,
   warnedFlags: Set<string>,
-  options?: RewriteOptions
+  options: RewriteOptions
 ): Promise<PackReadState> {
   const existing = readerStates.get(packSlot);
   if (existing) return existing;
 
-  const state = createPackReadState(env, pack, log, warnedFlags, options);
-  if (pack.packBytes <= WHOLE_PACK_MAX_BYTES) {
-    let loaded = 0;
-    for (const s of readerStates.values()) {
-      if (s.wholePack) loaded += s.wholePack.length;
-    }
-    if (loaded + pack.packBytes <= WHOLE_PACK_TOTAL_BUDGET) {
-      state.wholePack = await loadWholePack(env, pack, log, warnedFlags, options);
-    }
+  let wholeBytes = 0;
+  let rangeReaders = 0;
+  for (const state of readerStates.values()) {
+    if (state.wholePack) wholeBytes += state.wholePack.length;
+    else rangeReaders++;
   }
+  let wholePack: Uint8Array | undefined;
+  if (
+    pack.packBytes <= WHOLE_PACK_MAX_BYTES &&
+    wholeBytes + pack.packBytes <= WHOLE_PACK_TOTAL_BUDGET
+  ) {
+    wholePack = await loadWholePack(env, pack, log, warnedFlags, options);
+  }
+
+  const chunkSize = rangeWindowBytes(wholePack ? rangeReaders : rangeReaders + 1);
+  const readerLog = createLogger(env.LOG_LEVEL, { service: "RewritePackReader" });
+  function openReader(source: OrderedPackSnapshotEntry): SequentialReader {
+    return new SequentialReader(
+      env,
+      source.packKey,
+      source.packBytes,
+      chunkSize,
+      options.limiter,
+      (n) =>
+        countRewriteSubrequest(
+          log,
+          warnedFlags,
+          options,
+          `rewrite-range:${source.packKey}`,
+          { op: "r2:get-range", packKey: source.packKey },
+          n
+        ),
+      readerLog,
+      options.signal
+    );
+  }
+
+  if (chunkSize < rangeWindowBytes(rangeReaders)) {
+    // Selection opens readers serially and finishes before payload streaming.
+    // Every header needed later is copied, so the old buffers can go now.
+    for (const state of readerStates.values()) {
+      if (!state.wholePack) state.reader = openReader(state.pack);
+    }
+    log.debug("rewrite:resize-range-windows", { readers: rangeReaders + 1, chunkSize });
+  }
+  const state = { pack, reader: openReader(pack), wholePack };
   readerStates.set(packSlot, state);
   return state;
 }
@@ -445,19 +429,4 @@ export async function readSelectedHeader(
   const bytesLeft = Math.max(0, state.pack.packBytes - offset);
   const headerBytes = await state.reader.readRange(offset, Math.min(HEADER_READ_BYTES, bytesLeft));
   return readPackHeaderExFromBuf(headerBytes, 0);
-}
-
-/** Search packs in snapshot order; first match wins (duplicate selection). */
-export function resolveOrderedEntryByOid(
-  snapshot: OrderedPackSnapshot,
-  oid: string | Uint8Array
-): { packSlot: number; pack: OrderedPackSnapshotEntry; entryIndex: number } | undefined {
-  const candidate = findFirstPackedObjectCandidate(snapshot.packs, oid);
-  if (!candidate) return undefined;
-
-  return {
-    packSlot: candidate.packSlot,
-    pack: snapshot.packs[candidate.packSlot]!,
-    entryIndex: candidate.objectIndex,
-  };
 }

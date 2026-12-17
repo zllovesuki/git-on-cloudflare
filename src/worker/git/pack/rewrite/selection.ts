@@ -1,12 +1,8 @@
-import type { OrderedPackSnapshot } from "@/worker/git/operations/fetch/types";
+import type { OrderedPackSnapshot, SelectedPackEntries } from "@/worker/git/operations/fetch/types";
 import type { Logger } from "@/worker/common/logger";
 
-import { hexToBytes } from "@/worker/common";
-import {
-  createSelectedOidLookup,
-  type DuplicateHeaderCache,
-  type SelectionStats,
-} from "./ownership";
+import { OidLookup } from "@/worker/git/core/oidLookup";
+import type { DuplicateHeaderCache, SelectionStats } from "./ownership";
 import { collapseUnsafeRedirectOwners, compactDeadSlots } from "./selectionCompact";
 import {
   collectRetainedRedirectsNeedingBaseResolution,
@@ -15,7 +11,6 @@ import {
 import { addEntry, readHeaderAndResolveBase, type HeaderResolveResult } from "./selectionResolve";
 import {
   allocateSelectionTable,
-  resolveOrderedEntryByOid,
   sortSelectionSlots,
   type PackReadState,
   type RewriteOptions,
@@ -28,60 +23,73 @@ export type BuildSelectionResult = {
   addedDeltaBases: number;
 };
 
+/**
+ * Physical source positions and logical object identity have different jobs.
+ * OFS_DELTA needs an exact pack row, while the output must have one owner per
+ * OID. A redirected row can therefore stay live until its bases are resolved.
+ */
+export type SelectionContext = {
+  env: Env;
+  snapshot: OrderedPackSnapshot;
+  table: SelectionTable;
+  positions: Map<number, number>;
+  owners: OidLookup;
+  readerStates: Map<number, PackReadState>;
+  duplicateHeaders: DuplicateHeaderCache;
+  pendingBases: number[];
+  stats: SelectionStats;
+  log: Logger;
+  warnedFlags: Set<string>;
+  options: RewriteOptions;
+};
+
 export async function buildSelection(
   env: Env,
   snapshot: OrderedPackSnapshot,
-  neededOids: string[],
+  needed: SelectedPackEntries,
   log: Logger,
   warnedFlags: Set<string>,
-  options?: RewriteOptions
+  options: RewriteOptions
 ): Promise<BuildSelectionResult | undefined> {
-  const table = allocateSelectionTable(Math.max(neededOids.length, 16));
-  const readerStates = new Map<number, PackReadState>();
-  /** Maps selectionKey(packSlot, entryIndex) → selection slot for exact pack-position dedup. */
-  const dedupMap = new Map<number, number>();
-  const oidOwners = createSelectedOidLookup(table.capacity);
-  const duplicateHeaderCache: DuplicateHeaderCache = new Map();
-  const stats: SelectionStats = {
-    duplicateRedirects: 0,
-    duplicateOwnerUpgrades: 0,
-    duplicateOfsOwnerTakeovers: 0,
-    duplicateHeaderProbes: 0,
+  const selection: SelectionContext = {
+    env,
+    snapshot,
+    table: allocateSelectionTable(Math.max(needed.count, 16)),
+    positions: new Map(),
+    owners: new OidLookup(needed.count),
+    readerStates: new Map(),
+    duplicateHeaders: new Map(),
+    pendingBases: [],
+    stats: {
+      duplicateRedirects: 0,
+      duplicateOwnerUpgrades: 0,
+      duplicateOfsOwnerTakeovers: 0,
+      duplicateHeaderProbes: 0,
+    },
+    log,
+    warnedFlags,
+    options,
   };
+  const { table, readerStates, stats } = selection;
 
   const resolveStart = Date.now();
 
-  // Resolve all needed OIDs to their selected pack slot and entry index.
-  for (const oid of neededOids) {
-    if (options?.signal?.aborted) return undefined;
-
-    const oidBytes = hexToBytes(oid);
-    const location = resolveOrderedEntryByOid(snapshot, oidBytes);
-    if (!location) {
-      log.warn("rewrite:missing-needed-object", { oid });
+  // Both fetch closure and compaction have already chosen a physical row
+  // for each requested OID. Re-searching the catalog can change that choice.
+  for (let index = 0; index < needed.count; index++) {
+    if (options.signal?.aborted) return undefined;
+    const packSlot = needed.packSlots[index];
+    const entryIndex = needed.entryIndices[index];
+    const pack = snapshot.packs[packSlot];
+    if (!pack || entryIndex === undefined || entryIndex >= pack.idx.count) {
+      log.warn("rewrite:invalid-selection-position", { index, packSlot, entryIndex });
       return undefined;
     }
-
-    addEntry(table, dedupMap, location.packSlot, location.entryIndex, location.pack.idx);
+    addEntry(selection, packSlot, entryIndex);
   }
 
   const initialResolvedCount = table.count;
   const resolveMs = Date.now() - resolveStart;
-
-  // --- Early passthrough: skip header scan + base chase when every object
-  //     in a single pack is already selected. The passthrough stream path
-  //     reads raw pack bytes and needs none of the header data. ----------
-  if (snapshot.packs.length === 1 && table.count === snapshot.packs[0].idx.count) {
-    log.info("rewrite:selection", {
-      requestedOids: neededOids.length,
-      selectedEntries: table.count,
-      addedDeltaBases: 0,
-      resolveMs,
-      headerReadMs: 0,
-      baseChaseIterations: 0,
-    });
-    return { table, readerStates, addedDeltaBases: 0 };
-  }
 
   const headerStart = Date.now();
 
@@ -112,34 +120,20 @@ export async function buildSelection(
 
   async function processHeaderBatch(batch: Uint32Array | number[]): Promise<boolean> {
     for (const sel of batch) {
-      if (options?.signal?.aborted) return false;
-      const result = await readHeaderAndResolveBase(
-        table,
-        sel,
-        snapshot,
-        readerStates,
-        dedupMap,
-        oidOwners,
-        duplicateHeaderCache,
-        stats,
-        secondaryQueue,
-        env,
-        log,
-        warnedFlags,
-        options
-      );
+      if (options.signal?.aborted) return false;
+      const result = await readHeaderAndResolveBase(selection, sel);
       if (!collectResult(sel, result)) return false;
     }
     return true;
   }
 
   async function drainSecondaryQueue(): Promise<boolean> {
-    while (secondaryQueue.length > 0) {
+    while (selection.pendingBases.length > 0) {
       baseChaseIterations++;
-      if (options?.signal?.aborted) return false;
+      if (options.signal?.aborted) return false;
 
-      const batch = secondaryQueue;
-      secondaryQueue = [];
+      const batch = selection.pendingBases;
+      selection.pendingBases = [];
 
       // Keep each pass mostly forward-only within a pack so the reader can
       // stay on a small sliding window instead of bouncing around R2.
@@ -151,8 +145,9 @@ export async function buildSelection(
 
   // Sort once, then read object headers in offset order.
   // Sorting by (packSlot, offset) maximizes SequentialReader locality.
-  const sortedSels = buildSortedIndex(table.count);
-  let secondaryQueue: number[] = [];
+  const sortedSels = new Uint32Array(table.count);
+  for (let i = 0; i < table.count; i++) sortedSels[i] = i;
+  sortSelectionSlots(table, sortedSels);
 
   if (!(await processHeaderBatch(sortedSels))) return undefined;
 
@@ -177,20 +172,8 @@ export async function buildSelection(
     sortSelectionSlots(table, retainedRedirects);
 
     for (const sel of retainedRedirects) {
-      if (options?.signal?.aborted) return undefined;
-      const resolved = await resolveRetainedRedirectBase(
-        table,
-        sel,
-        snapshot,
-        readerStates,
-        dedupMap,
-        duplicateHeaderCache,
-        secondaryQueue,
-        env,
-        log,
-        warnedFlags,
-        options
-      );
+      if (options.signal?.aborted) return undefined;
+      const resolved = await resolveRetainedRedirectBase(selection, sel);
       if (!resolved) return undefined;
       retainedRedirectResolutions++;
     }
@@ -224,11 +207,11 @@ export async function buildSelection(
   const addedDeltaBases = table.count - initialResolvedCount;
 
   log.info("rewrite:selection", {
-    requestedOids: neededOids.length,
+    requestedOids: needed.count,
     selectedEntries: table.count,
     addedDeltaBases,
     duplicateCanonicalizations,
-    ownerLookupEntries: oidOwners.count,
+    ownerLookupEntries: selection.owners.count,
     duplicateRedirects: stats.duplicateRedirects,
     duplicateOwnerUpgrades: stats.duplicateOwnerUpgrades,
     duplicateOfsOwnerTakeovers: stats.duplicateOfsOwnerTakeovers,
@@ -241,10 +224,4 @@ export async function buildSelection(
   });
 
   return { table, readerStates, addedDeltaBases };
-
-  function buildSortedIndex(count: number): Uint32Array {
-    const indices = new Uint32Array(count);
-    for (let i = 0; i < count; i++) indices[i] = i;
-    return sortSelectionSlots(table, indices) as Uint32Array;
-  }
 }

@@ -2,7 +2,35 @@ import { assert, test } from "vitest";
 
 import { createLogger } from "@/worker/common";
 import { buildOutputOrder, compactDeadSlots } from "@/worker/git/pack/rewrite/plan";
-import { allocateSelectionTable } from "@/worker/git/pack/rewrite/shared";
+import { allocateSelectionTable, growSelectionTable } from "@/worker/git/pack/rewrite/shared";
+
+test("backwards cross-pack dependencies take one additional forward sweep", () => {
+  const table = allocateSelectionTable(7);
+  table.count = 7;
+  // Each successive base in the older pack unlocks an earlier delta in
+  // the newer one. The last row is a forward child of the first delta.
+  table.packSlots.set([0, 0, 0, 1, 1, 1, 0]);
+  table.offsets.set([12, 112, 212, 12, 112, 212, 312]);
+  table.baseSlots.set([5, 4, 3, -1, -1, -1, 0]);
+  const log = createLogger("error", { service: "test" });
+  assert.isTrue(buildOutputOrder(table, log));
+  assert.deepEqual(Array.from(table.outputOrder), [3, 4, 5, 0, 1, 2, 6]);
+
+  table.baseSlots[5] = 6;
+  assert.isFalse(buildOutputOrder(table, log));
+});
+
+test("selection growth and compaction preserve pack slots beyond 255", () => {
+  const table = allocateSelectionTable(2);
+  table.packSlots.set([255, 256]);
+  growSelectionTable(table);
+  table.packSlots[2] = 257;
+  table.count = 3;
+  assert.deepEqual(Array.from(table.packSlots.subarray(0, 3)), [255, 256, 257]);
+
+  compactDeadSlots(table, new Map([[0, 1]]), createLogger("error", { service: "test" }));
+  assert.deepEqual(Array.from(table.packSlots.subarray(0, table.count)), [256, 257]);
+});
 
 test("compactDeadSlots preserves base slots for live rows that move", () => {
   const table = allocateSelectionTable(4);

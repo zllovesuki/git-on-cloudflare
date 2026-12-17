@@ -1,8 +1,8 @@
-import type { HeadInfo, Ref } from "@/worker/git";
 import type { CacheContext } from "@/worker/cache/cache";
 
 import {
   capabilityAdvertisement,
+  refsUnavailableResponse,
   parseV2Command,
   pktLine,
   flushPkt,
@@ -13,7 +13,6 @@ import { loadPeeledTagTargets } from "@/worker/git/object-store";
 import { handleFetchV2Streaming } from "@/worker/git/operations/uploadStream";
 import { handleStreamingReceivePackPOST } from "@/worker/git/receive/streamReceivePack";
 import { asBodyInit, gunzip } from "@/worker/common";
-import { buildCacheKeyFrom, cacheOrLoadJSONForRequest } from "@/worker/cache";
 import { markRequestPrivate, responseCacheControl } from "@/worker/cache/policy";
 import { isValidOwnerRepo } from "@/shared/web";
 import { resolveRepositoryRoute, type RepositoryRoute } from "@/worker/repositories/route";
@@ -93,7 +92,7 @@ async function decodeUploadPackBody(request: Request): Promise<Uint8Array | Resp
 
 /**
  * Handles Git upload-pack (fetch) POST requests.
- * Supports both protocol v2 and legacy protocol based on Git-Protocol header.
+ * A v2-formatted body also works when an intermediary drops Git-Protocol.
  */
 async function handleUploadPackPOST(
   env: Env,
@@ -105,7 +104,7 @@ async function handleUploadPackPOST(
   if (decodedBody instanceof Response) return decodedBody;
   const body = decodedBody;
   const gitProto = request.headers.get("Git-Protocol") || "";
-  const { command } = parseV2Command(body);
+  const { command, args } = parseV2Command(body);
   // Accept either explicit v2 header or a v2-formatted body (contains command=...)
   if (!/version=2/.test(gitProto) && !command) {
     return new Response("Expected Git protocol v2 (set Git-Protocol: version=2)\n", {
@@ -114,25 +113,11 @@ async function handleUploadPackPOST(
   }
 
   if (command === "ls-refs") {
-    const loader = async (): Promise<{ head: HeadInfo | undefined; refs: Ref[] } | null> => {
-      try {
-        const result = await getHeadAndRefs(env, route.doName, cacheCtx);
-        return { head: result.head, refs: result.refs };
-      } catch {
-        return null;
-      }
-    };
-    const cacheKeyRefs = buildCacheKeyFrom(request, "/_cache/refs", { repo: route.doName });
-    const refsData = await cacheOrLoadJSONForRequest<{ head: HeadInfo | undefined; refs: Ref[] }>(
-      cacheCtx,
-      cacheKeyRefs,
-      loader,
-      60
-    );
-    const { head, refs } = refsData || { refs: [] };
-
-    // Parse ls-refs arguments (reuse already-read body to avoid double-read of the stream)
-    const { args } = parseV2Command(body);
+    // A clone immediately following a push must see the newly published tip.
+    // The UI's short-lived ref cache can still describe the previous commit.
+    const snapshot = await getHeadAndRefs(env, route.doName, cacheCtx).catch(() => null);
+    if (!snapshot) return refsUnavailableResponse();
+    const { head, refs } = snapshot;
     const refPrefixes: string[] = [];
     let wantPeel = false;
     for (const a of args) {
@@ -193,7 +178,7 @@ async function handleUploadPackPOST(
   }
 
   if (command === "fetch") {
-    return handleFetchV2Streaming(env, route.doName, body, request.signal, cacheCtx);
+    return handleFetchV2Streaming(env, route.doName, args, request.signal, cacheCtx);
   }
 
   return new Response("Unsupported command or malformed request\n", { status: 400 });

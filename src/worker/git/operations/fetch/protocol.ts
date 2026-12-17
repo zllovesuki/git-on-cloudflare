@@ -2,48 +2,16 @@ import type { CacheContext } from "@/worker/cache";
 
 import { asBodyInit } from "@/worker/common";
 import { responseCacheControl } from "@/worker/cache/policy";
-import { pktLine, delimPkt, flushPkt, concatChunks } from "@/worker/git/core";
+import { pktLine, flushPkt, concatChunks } from "@/worker/git/core";
 
 /**
- * Builds acknowledgment section for git protocol v2.
- */
-export function buildAckSection(ackOids: string[], done: boolean): Uint8Array[] {
-  const chunks: Uint8Array[] = [];
-
-  if (!done) {
-    chunks.push(pktLine("acknowledgments\n"));
-    if (ackOids && ackOids.length > 0) {
-      for (let i = 0; i < ackOids.length; i++) {
-        const oid = ackOids[i];
-        const suffix = i === ackOids.length - 1 ? "ready" : "common";
-        chunks.push(pktLine(`ACK ${oid} ${suffix}\n`));
-      }
-    } else {
-      chunks.push(pktLine("NAK\n"));
-    }
-    chunks.push(delimPkt());
-  }
-  chunks.push(pktLine("packfile\n"));
-
-  return chunks;
-}
-
-/**
- * Builds an ACK/NAK-only response when no packfile is needed.
+ * This v2 response ends the negotiation round with a flush. `ready` is a
+ * separate line reserved for a response that also contains a packfile.
  */
 export function buildAckOnlyResponse(ackOids: string[], cacheCtx?: CacheContext): Response {
-  const chunks: Uint8Array[] = [pktLine("acknowledgments\n")];
-
-  if (ackOids && ackOids.length > 0) {
-    for (let i = 0; i < ackOids.length; i++) {
-      const oid = ackOids[i];
-      const suffix = i === ackOids.length - 1 ? "ready" : "common";
-      chunks.push(pktLine(`ACK ${oid} ${suffix}\n`));
-    }
-  } else {
-    chunks.push(pktLine("NAK\n"));
-  }
-
+  const chunks = [pktLine("acknowledgments\n")];
+  if (ackOids.length === 0) chunks.push(pktLine("NAK\n"));
+  for (const oid of ackOids) chunks.push(pktLine(`ACK ${oid}\n`));
   chunks.push(flushPkt());
 
   return new Response(asBodyInit(concatChunks(chunks)), {

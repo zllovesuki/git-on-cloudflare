@@ -2,18 +2,24 @@ import { describe, expect, it } from "vitest";
 import { env } from "cloudflare:workers";
 import { listCommitChangedFiles } from "@/worker/git";
 import {
+  findOffsetIndex,
   hasObjectsBatch,
   loadIdxView,
   parseIdxView,
   readObject,
   getNextOffsetByIndex,
 } from "@/worker/git/object-store";
-import { computeNeededFast } from "@/worker/git/operations/fetch/neededFast";
+import {
+  buildServeUploadPackPlan,
+  FetchWantError,
+  loadUploadPackSnapshot,
+} from "@/worker/git/operations/fetch/plan";
+import { selectedOids } from "./util/pack-ref-index";
 import { hexToBytes } from "@/worker/common/hex";
 import {
   callStubWithRetry,
   deleteLooseObjectCopies,
-  seedLegacyPackedRepo,
+  seedPackedRepoState,
   uniqueRepoId,
 } from "./util/test-helpers";
 import { setupRepoForTests } from "./util/repoSeed";
@@ -82,23 +88,35 @@ function makeTracingLimiter(labels: string[]) {
 }
 
 describe("pack-first read path closure", () => {
-  it("treats empty batch ref results as resolved without per-object fallback reads", async () => {
-    const repo = uniqueRepoId("pack-needed-fast-empty-refs");
+  it("selects a tree and its leaf from indexes without payload reads", async () => {
+    const repo = uniqueRepoId("pack-tree-want");
     await setupRepoForTests(env, "o", repo);
     const repoId = `o/${repo}`;
     const seeded = await seedPackFirstRepo(repoId);
     await deleteLooseObjectCopies(env, seeded.getStub, seeded.objectOids);
 
     const cacheCtx = createTestCacheContext(`https://example.com/${repoId}/git-upload-pack`);
-    const needed = await computeNeededFast(env, repoId, [seeded.nextTree.oid], [], cacheCtx);
-
-    expect(new Set(needed)).toEqual(new Set([seeded.nextTree.oid, seeded.nextBlob.oid]));
-    expect(cacheCtx.memo?.refs?.get(seeded.nextBlob.oid)).toEqual([]);
-    expect(cacheCtx.memo?.objects?.has(seeded.nextBlob.oid)).not.toBe(true);
+    const labels: string[] = [];
+    cacheCtx.memo = { limiter: makeTracingLimiter(labels) };
+    const loaded = await loadUploadPackSnapshot(env, repoId, cacheCtx);
+    if (loaded.type !== "Ready") throw new Error(loaded.reason);
+    const plan = await buildServeUploadPackPlan(
+      env,
+      repoId,
+      loaded.snapshot,
+      [seeded.nextTree.oid],
+      [seeded.baseCommit.oid],
+      undefined,
+      cacheCtx
+    );
+    expect(new Set(selectedOids(plan.snapshot.packs, plan.neededEntries))).toEqual(
+      new Set([seeded.nextTree.oid, seeded.nextBlob.oid])
+    );
+    expect(labels).not.toContain("r2:get-range");
   });
 
-  it("keeps loose-only wants as partial results instead of inventing compatibility refs", async () => {
-    const repo = uniqueRepoId("pack-needed-fast-pack-only");
+  it("rejects loose-only wants even when a pack contains the rest of the graph", async () => {
+    const repo = uniqueRepoId("pack-only-want");
     await setupRepoForTests(env, "o", repo);
     const repoId = `o/${repo}`;
     const getStub = () => env.REPO_DO.get(env.REPO_DO.idFromName(repoId));
@@ -118,20 +136,21 @@ describe("pack-first read path closure", () => {
       { type: "tree", payload: treePayload },
     ]);
 
-    await seedLegacyPackedRepo({
+    await seedPackedRepoState({
       env,
       repoId,
       getStub,
-      packs: [{ name: "pack-needed-fast-pack-only.pack", packBytes }],
+      packs: [{ name: "pack-only-want.pack", packBytes }],
       refs: [{ name: "refs/heads/main", oid: commit.oid }],
       head: { target: "refs/heads/main", oid: commit.oid },
       looseObjects: [commit],
     });
     const cacheCtx = createTestCacheContext(`https://example.com/${repoId}/git-upload-pack`);
-    const needed = await computeNeededFast(env, repoId, [commit.oid], [], cacheCtx);
-
-    expect(needed).toEqual([commit.oid]);
-    expect(cacheCtx.memo?.refs?.has(commit.oid)).not.toBe(true);
+    const loaded = await loadUploadPackSnapshot(env, repoId, cacheCtx);
+    if (loaded.type !== "Ready") throw new Error(loaded.reason);
+    await expect(
+      buildServeUploadPackPlan(env, repoId, loaded.snapshot, [commit.oid], [], undefined, cacheCtx)
+    ).rejects.toBeInstanceOf(FetchWantError);
   });
 
   it("coalesces concurrent idx loads and only decrements the request budget once per pack", async () => {
@@ -164,12 +183,11 @@ describe("pack-first read path closure", () => {
     );
 
     expect(found).toEqual([true, true, true, true, true, true]);
-    // The idx loader now uses packCatalog.packBytes as the pack-size hint,
-    // so a cold load for this single seeded pack only spends the idx fetch budget.
+    // The catalog supplies the pack size, so only the index costs an R2 request.
     expect(cacheCtx.memo?.subreqBudget).toBe(9);
   });
 
-  it("reuses hinted idx loads across requests without another R2 fetch", async () => {
+  it("reuses idx loads across requests without another R2 fetch", async () => {
     const repo = uniqueRepoId("pack-idx-cross-request");
     await setupRepoForTests(env, "o", repo);
     const repoId = `o/${repo}`;
@@ -234,7 +252,7 @@ describe("pack-first read path closure", () => {
     expect(cacheCtx.memo?.subreqBudget).toBe(18);
   });
 
-  it("does not let a bad pack-size hint poison later idx loads", async () => {
+  it("repairs a stale pack size using the size-matched cached index", async () => {
     const repo = uniqueRepoId("pack-idx-hint-poison");
     await setupRepoForTests(env, "o", repo);
     const repoId = `o/${repo}`;
@@ -256,6 +274,10 @@ describe("pack-first read path closure", () => {
     expect(healed).toBeDefined();
     const healedLastPackIndex = healed!.sortedOffsetIndices[healed!.count - 1]!;
     expect(getNextOffsetByIndex(healed!, healedLastPackIndex)).toBe(pack.packBytes - 20);
+
+    // The original request still holds the stale size in its own memo.
+    expect(await loadIdxView(env, pack.packKey, poisonCtx, pack.packBytes)).toBe(healed);
+    expect(poisonCtx.memo?.idxViews?.get(pack.packKey)).toBe(healed);
   });
 
   it("parses 64-bit idx offsets without truncating them to 32 bits", () => {
@@ -268,7 +290,8 @@ describe("pack-first read path closure", () => {
 
     expect(view).toBeDefined();
     expect(view!.offsets[0]).toBe(offset);
-    expect(view!.sortedOffsets[0]).toBe(offset);
+    expect(findOffsetIndex(view!, offset)).toBe(0);
+    expect(findOffsetIndex(view!, 123)).toBeUndefined();
     expect(getNextOffsetByIndex(view!, 0)).toBe(packSize - 20);
   });
 

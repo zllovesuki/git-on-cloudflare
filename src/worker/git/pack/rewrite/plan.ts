@@ -2,4 +2,4 @@
 
 export { buildSelection, type BuildSelectionResult } from "./selection";
 export { compactDeadSlots } from "./selectionCompact";
-export { buildOutputOrder, canPassthroughSinglePack, computeHeaderLengths } from "./layout";
+export { buildOutputOrder, canPassthroughSinglePack, computeOutputOffsets } from "./layout";

@@ -1,8 +1,6 @@
-import type { OrderedPackSnapshot } from "@/worker/git/operations/fetch/types";
-import type { Logger } from "@/worker/common/logger";
-
-import { collectPackedObjectCandidates } from "@/worker/git/object-store";
+import { findOidRunInIdx } from "@/worker/git/object-store";
 import type { PackHeaderEx } from "../packMeta";
+import type { SelectionContext } from "./selection";
 import {
   copySelectionRow,
   ensurePackReadState,
@@ -11,24 +9,8 @@ import {
   setSelectionEntryIdentity,
   storeSelectionHeader,
   type PackReadState,
-  type RewriteOptions,
   type SelectionTable,
 } from "./shared";
-
-/**
- * Planner-local OID owner table.
- *
- * This keeps canonical ownership keyed by the 20-byte object ID without
- * materializing hex strings or per-entry JS objects. The table stores only
- * live owner rows; duplicate rows are redirected and compacted later.
- */
-export type SelectedOidLookup = {
-  count: number;
-  mask: number;
-  used: Uint8Array;
-  keys: Uint8Array;
-  owners: Int32Array;
-};
 
 /**
  * Duplicate-run probes may re-read the same candidate entry header multiple
@@ -58,116 +40,8 @@ type FullDuplicateCandidate =
       kind: "swap";
       packSlot: number;
       entryIndex: number;
-      offset: number;
-      nextOffset: number;
       header: PackHeaderEx;
     };
-
-/** Smallest power-of-two table size for the open-addressed OID owner map. */
-function nextPowerOfTwo(value: number): number {
-  let out = 1;
-  while (out < value) out <<= 1;
-  return out;
-}
-
-/** Hash a raw 20-byte object ID stored at `start` in `rawBytes`. */
-function hashOidAt(rawBytes: Uint8Array, start: number): number {
-  let hash = 2166136261;
-  for (let i = 0; i < 20; i++) {
-    hash ^= rawBytes[start + i]!;
-    hash = Math.imul(hash, 16777619);
-  }
-  return hash >>> 0;
-}
-
-function slotKeyEquals(
-  keys: Uint8Array,
-  slot: number,
-  rawBytes: Uint8Array,
-  start: number
-): boolean {
-  const keyStart = slot * 20;
-  for (let i = 0; i < 20; i++) {
-    if (keys[keyStart + i] !== rawBytes[start + i]) return false;
-  }
-  return true;
-}
-
-/** Create the planner's `OID -> owner selection slot` table. */
-export function createSelectedOidLookup(minimumEntries: number): SelectedOidLookup {
-  const slotCount = nextPowerOfTwo(Math.max(16, minimumEntries * 2));
-  return {
-    count: 0,
-    mask: slotCount - 1,
-    used: new Uint8Array(slotCount),
-    keys: new Uint8Array(slotCount * 20),
-    owners: new Int32Array(slotCount).fill(-1),
-  };
-}
-
-/** Rebuild the owner map when it crosses the target load factor. */
-function rehashSelectedOidLookup(lookup: SelectedOidLookup, nextSlotCount: number): void {
-  const previousUsed = lookup.used;
-  const previousKeys = lookup.keys;
-  const previousOwners = lookup.owners;
-
-  lookup.mask = nextSlotCount - 1;
-  lookup.used = new Uint8Array(nextSlotCount);
-  lookup.keys = new Uint8Array(nextSlotCount * 20);
-  lookup.owners = new Int32Array(nextSlotCount).fill(-1);
-  lookup.count = 0;
-
-  for (let slot = 0; slot < previousUsed.length; slot++) {
-    if (!previousUsed[slot]) continue;
-    const keyStart = slot * 20;
-    setSelectedOidOwner(lookup, previousKeys, keyStart, previousOwners[slot]!);
-  }
-}
-
-function ensureSelectedOidLookupCapacity(lookup: SelectedOidLookup): void {
-  if ((lookup.count + 1) * 10 <= lookup.used.length * 7) return;
-  rehashSelectedOidLookup(lookup, lookup.used.length * 2);
-}
-
-/** Return the live owner row for an OID, or `-1` if the OID is unseen. */
-function findSelectedOidOwner(
-  lookup: SelectedOidLookup,
-  rawBytes: Uint8Array,
-  start: number
-): number {
-  let slot = hashOidAt(rawBytes, start) & lookup.mask;
-  while (lookup.used[slot]) {
-    if (slotKeyEquals(lookup.keys, slot, rawBytes, start)) {
-      return lookup.owners[slot]!;
-    }
-    slot = (slot + 1) & lookup.mask;
-  }
-  return -1;
-}
-
-/** Install or replace the live owner row for an OID. */
-function setSelectedOidOwner(
-  lookup: SelectedOidLookup,
-  rawBytes: Uint8Array,
-  start: number,
-  ownerSel: number
-): void {
-  ensureSelectedOidLookupCapacity(lookup);
-
-  let slot = hashOidAt(rawBytes, start) & lookup.mask;
-  while (lookup.used[slot]) {
-    if (slotKeyEquals(lookup.keys, slot, rawBytes, start)) {
-      lookup.owners[slot] = ownerSel;
-      return;
-    }
-    slot = (slot + 1) & lookup.mask;
-  }
-
-  lookup.used[slot] = 1;
-  lookup.keys.set(rawBytes.subarray(start, start + 20), slot * 20);
-  lookup.owners[slot] = ownerSel;
-  lookup.count++;
-}
 
 export function clonePackHeader(header: PackHeaderEx): PackHeaderEx {
   return {
@@ -204,24 +78,15 @@ async function readDuplicateCandidateHeader(
 }
 
 export async function claimCanonicalOwner(
-  table: SelectionTable,
-  sel: number,
-  snapshot: OrderedPackSnapshot,
-  readerStates: Map<number, PackReadState>,
-  dedupMap: Map<number, number>,
-  oidOwners: SelectedOidLookup,
-  duplicateHeaderCache: DuplicateHeaderCache,
-  stats: SelectionStats,
-  env: Env,
-  log: Logger,
-  warnedFlags: Set<string>,
-  options?: RewriteOptions
+  selection: SelectionContext,
+  sel: number
 ): Promise<ClaimOwnerResult> {
+  const { table, snapshot, positions, owners, stats, log } = selection;
   // The rewrite output still prefers a single live row per OID, but OFS-pinned
   // rows may need to reclaim ownership so pack-local base chains stay valid.
   // Resolve that ownership before wiring any new base edges.
   const oidStart = sel * 20;
-  const ownerSel = findSelectedOidOwner(oidOwners, table.oidsRaw, oidStart);
+  const ownerSel = owners.get(table.oidsRaw, oidStart);
   if (ownerSel >= 0) {
     const currentKey = selectionKey(table.packSlots[sel]!, table.entryIndices[sel]!);
     if (ownerSel === sel) {
@@ -233,7 +98,7 @@ export async function claimCanonicalOwner(
       // just the resulting OID. Let that exact row take ownership back so the
       // later topology sort still sees the original acyclic within-pack chain.
       stats.duplicateOfsOwnerTakeovers++;
-      setSelectedOidOwner(oidOwners, table.oidsRaw, oidStart, sel);
+      owners.set(table.oidsRaw, sel, oidStart);
       return {
         kind: "takeover",
         canonicalized: false,
@@ -244,7 +109,7 @@ export async function claimCanonicalOwner(
     // Keep future exact pack-position lookups collapsed onto the current live
     // owner. Without this, later base resolution can recreate an extra row for
     // the same pack entry after ownership already converged.
-    dedupMap.set(currentKey, ownerSel);
+    positions.set(currentKey, ownerSel);
 
     if (
       !table.ofsPinned[ownerSel] &&
@@ -256,7 +121,6 @@ export async function claimCanonicalOwner(
       // arrives. This upgrades the owner in place and keeps any already-wired
       // `baseSlots` stable.
       stats.duplicateOwnerUpgrades++;
-      setSelectedOidOwner(oidOwners, table.oidsRaw, oidStart, ownerSel);
       return {
         kind: "redirect",
         canonicalized: true,
@@ -276,23 +140,11 @@ export async function claimCanonicalOwner(
   if (!table.ofsPinned[sel] && (table.typeCodes[sel] === 6 || table.typeCodes[sel] === 7)) {
     // Delta rows get one extra chance to become the canonical owner by
     // locating a full-object duplicate anywhere in the snapshot.
-    const candidate = await tryCanonicalizeDeltaSelectionToFull(
-      table,
-      sel,
-      snapshot,
-      readerStates,
-      dedupMap,
-      duplicateHeaderCache,
-      stats,
-      env,
-      log,
-      warnedFlags,
-      options
-    );
+    const candidate = await tryCanonicalizeDeltaSelectionToFull(selection, sel);
     if (candidate.kind === "redirect") {
       // The best full-object duplicate is already selected elsewhere. Publish
       // that row as the owner immediately so later duplicates short-circuit.
-      setSelectedOidOwner(oidOwners, table.oidsRaw, oidStart, candidate.targetSel);
+      owners.set(table.oidsRaw, candidate.targetSel, oidStart);
       return {
         kind: "redirect",
         canonicalized: true,
@@ -305,22 +157,20 @@ export async function claimCanonicalOwner(
       // to the chosen full-object duplicate and keep this same `sel` alive.
       const altPack = snapshot.packs[candidate.packSlot]!;
       setSelectionEntryIdentity(table, sel, candidate.packSlot, candidate.entryIndex, altPack.idx);
-      if (
-        !storeSelectionHeader(table, sel, candidate.offset, candidate.nextOffset, candidate.header)
-      ) {
+      if (!storeSelectionHeader(table, sel, candidate.header)) {
         log.warn("rewrite:invalid-payload-length", {
           packKey: altPack.packKey,
-          offset: candidate.offset,
+          offset: table.offsets[sel],
         });
         return { kind: "error" };
       }
       table.baseSlots[sel] = -1;
-      setSelectedOidOwner(oidOwners, table.oidsRaw, oidStart, sel);
+      owners.set(table.oidsRaw, sel, oidStart);
       return { kind: "swapped" };
     }
   }
 
-  setSelectedOidOwner(oidOwners, table.oidsRaw, oidStart, sel);
+  owners.set(table.oidsRaw, sel, oidStart);
   return { kind: "unchanged", canonicalized: false };
 }
 
@@ -342,70 +192,63 @@ function upgradeOwnerSelectionToFull(
 }
 
 async function tryCanonicalizeDeltaSelectionToFull(
-  table: SelectionTable,
-  sel: number,
-  snapshot: OrderedPackSnapshot,
-  readerStates: Map<number, PackReadState>,
-  dedupMap: Map<number, number>,
-  duplicateHeaderCache: DuplicateHeaderCache,
-  stats: SelectionStats,
-  env: Env,
-  log: Logger,
-  warnedFlags: Set<string>,
-  options?: RewriteOptions
+  selection: SelectionContext,
+  sel: number
 ): Promise<FullDuplicateCandidate> {
+  const {
+    table,
+    snapshot,
+    readerStates,
+    positions,
+    duplicateHeaders,
+    stats,
+    env,
+    log,
+    warnedFlags,
+    options,
+  } = selection;
   const packSlot = table.packSlots[sel]!;
   const entryIndex = table.entryIndices[sel]!;
   const currentKey = selectionKey(packSlot, entryIndex);
   const rawBytes = table.oidsRaw.subarray(sel * 20, sel * 20 + 20);
 
-  // Scan duplicate runs in caller-provided snapshot order so tie-breaking
-  // stays deterministic. The first full-object duplicate wins; if it is
-  // already selected, redirect to that row instead of creating a second owner.
-  for (const candidate of collectPackedObjectCandidates(snapshot.packs, rawBytes)) {
-    if (candidate.packSlot === packSlot && candidate.objectIndex === entryIndex) continue;
+  // A full duplicate is an optimization. Only inspect indexes already in
+  // the snapshot here. Compaction loads fallback indexes for required bases.
+  for (let altSlot = 0; altSlot < snapshot.packs.length; altSlot++) {
+    const altPack = snapshot.packs[altSlot];
+    const run = findOidRunInIdx(altPack.idx, rawBytes);
+    if (!run) continue;
+    for (let altIndex = run.startIndex; altIndex <= run.endIndex; altIndex++) {
+      if (altSlot === packSlot && altIndex === entryIndex) continue;
+      const altReadState = await ensurePackReadState(
+        env,
+        altPack,
+        altSlot,
+        readerStates,
+        log,
+        warnedFlags,
+        options
+      );
+      const altKey = selectionKey(altSlot, altIndex);
+      const altHeader = await readDuplicateCandidateHeader(
+        duplicateHeaders,
+        stats,
+        altKey,
+        altReadState,
+        altPack.idx.offsets[altIndex]
+      );
+      if (!altHeader || altHeader.type === 6 || altHeader.type === 7) continue;
 
-    const altPack = snapshot.packs[candidate.packSlot]!;
-    const altReadState = await ensurePackReadState(
-      env,
-      altPack,
-      candidate.packSlot,
-      readerStates,
-      log,
-      warnedFlags,
-      options
-    );
-    const altKey = selectionKey(candidate.packSlot, candidate.objectIndex);
-    const altHeader = await readDuplicateCandidateHeader(
-      duplicateHeaderCache,
-      stats,
-      altKey,
-      altReadState,
-      candidate.offset
-    );
-    if (!altHeader || altHeader.type === 6 || altHeader.type === 7) continue;
-
-    const existingOwner = dedupMap.get(altKey);
-    if (existingOwner !== undefined && existingOwner !== sel) {
-      // Keep the original position key pointing at the existing owner so any
-      // OFS bases already resolved against this slot continue to hit the
-      // canonical full-object selection after dead-slot compaction.
-      dedupMap.set(currentKey, existingOwner);
-      return { kind: "redirect", targetSel: existingOwner };
+      // Keep both physical position keys pointing at the surviving row.
+      // Later OFS lookups may still ask for either exact source position.
+      const existingOwner = positions.get(altKey);
+      if (existingOwner !== undefined && existingOwner !== sel) {
+        positions.set(currentKey, existingOwner);
+        return { kind: "redirect", targetSel: existingOwner };
+      }
+      positions.set(altKey, sel);
+      return { kind: "swap", packSlot: altSlot, entryIndex: altIndex, header: altHeader };
     }
-
-    // Replace the selected delta in-place with the verified full-object
-    // duplicate. The original position key intentionally keeps pointing at
-    // `sel` so future OFS lookups collapse onto the same live owner slot.
-    dedupMap.set(altKey, sel);
-    return {
-      kind: "swap",
-      packSlot: candidate.packSlot,
-      entryIndex: candidate.objectIndex,
-      offset: candidate.offset,
-      nextOffset: candidate.nextOffset,
-      header: altHeader,
-    };
   }
 
   return { kind: "none" };

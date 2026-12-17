@@ -4,7 +4,7 @@
 
 import { parseGitObject, type GitObjectType } from "./objects";
 import { parseCommitLinks } from "./commitParse";
-import { createInflateStream, bytesToHex, createBlobFromBytes } from "@/worker/common";
+import { createInflateStream, createBlobFromBytes } from "@/worker/common";
 
 const td = new TextDecoder();
 
@@ -63,25 +63,4 @@ export function parseTagTarget(
     default:
       return null;
   }
-}
-
-/**
- * Parse a tree payload and return child object OIDs.
- * Git tree format: "<mode> <name>\0<20-byte-oid>" repeated.
- */
-export function parseTreeChildOids(payload: Uint8Array): string[] {
-  const out: string[] = [];
-  let i = 0;
-  while (i < payload.length) {
-    let sp = i;
-    while (sp < payload.length && payload[sp] !== 0x20) sp++;
-    if (sp >= payload.length) break;
-    let nul = sp + 1;
-    while (nul < payload.length && payload[nul] !== 0x00) nul++;
-    if (nul + 20 > payload.length) break;
-    const oidBytes = payload.subarray(nul + 1, nul + 21);
-    out.push(bytesToHex(oidBytes));
-    i = nul + 21;
-  }
-  return out;
 }

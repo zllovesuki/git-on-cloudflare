@@ -1,47 +1,78 @@
-import { assert, test } from "vitest";
-import { pktLine, delimPkt, flushPkt, parseFetchArgs } from "@/worker/git";
+import { expect, test } from "vitest";
+import { parseV2Command } from "@/worker/git/core/protocol";
+import { concatChunks, delimPkt, flushPkt, pktLine } from "@/worker/git/core/pktline";
+import { parseFetchArgs } from "@/worker/git/operations/args";
 
-function buildFetchBody({
-  wants,
-  haves,
-  done,
-}: {
-  wants: string[];
-  haves: string[];
-  done?: boolean;
-}): Uint8Array {
-  const chunks: Uint8Array[] = [];
-  chunks.push(pktLine("command=fetch\n"));
-  chunks.push(delimPkt());
-  for (const w of wants) chunks.push(pktLine(`want ${w}\n`));
-  for (const h of haves) chunks.push(pktLine(`have ${h}\n`));
-  if (done) chunks.push(pktLine("done\n"));
-  chunks.push(flushPkt());
-  const total = chunks.reduce((n, c) => n + c.byteLength, 0);
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.byteLength;
+const first = "0123456789abcdef0123456789abcdef01234567";
+const second = "89abcdef0123456789abcdef0123456789abcdef";
+
+test("rejects incomplete commands and malformed length fields without using a partial want list", () => {
+  const valid = concatChunks([
+    pktLine("command=fetch\n"),
+    delimPkt(),
+    pktLine(`want ${first}\n`),
+    pktLine("done\n"),
+  ]);
+  for (const tail of ["", "000", "004x0000", "00000000"]) {
+    const body = concatChunks([valid, new TextEncoder().encode(tail)]);
+    expect(parseV2Command(body).command).toBe("");
   }
-  return out;
-}
-
-const O1 = "0123456789abcdef0123456789abcdef01234567";
-const O2 = "89abcdef0123456789abcdef0123456789abcdef";
-
-test("parseFetchArgs extracts wants/haves/done after delim", () => {
-  const body = buildFetchBody({ wants: [O1], haves: [O2], done: true });
-  const res = parseFetchArgs(body);
-  assert.deepEqual(res.wants, [O1]);
-  assert.deepEqual(res.haves, [O2]);
-  assert.isTrue(res.done);
+  expect(pktLine(new Uint8Array(65_516))).toHaveLength(65_520);
+  expect(() => pktLine(new Uint8Array(65_517))).toThrow(RangeError);
 });
 
-test("parseFetchArgs handles multiple wants/haves and missing done", () => {
-  const body = buildFetchBody({ wants: [O1, O2], haves: [O2, O1], done: false });
-  const res = parseFetchArgs(body);
-  assert.deepEqual(new Set(res.wants), new Set([O1, O2]));
-  assert.deepEqual(res.haves, [O2, O1]);
-  assert.isFalse(res.done);
+test("fetch parses only the argument section once, including no-progress", () => {
+  const body = concatChunks([
+    pktLine("command=fetch\n"),
+    pktLine(`want ${second}\n`),
+    delimPkt(),
+    pktLine(`want ${first}\n`),
+    pktLine(`have ${second}\n`),
+    pktLine("no-progress\n"),
+    pktLine("ofs-delta\n"),
+    pktLine("done\n"),
+    flushPkt(),
+  ]);
+  const { args } = parseV2Command(body);
+  expect(parseFetchArgs(args)).toEqual({
+    wants: [first],
+    haves: [second],
+    done: true,
+    noProgress: true,
+    ofsDelta: true,
+  });
+});
+
+test("deduplicates wants and haves without changing first-seen order", () => {
+  const args = [
+    `want ${first}`,
+    `want ${second}`,
+    `want ${first}`,
+    `have ${second}`,
+    `have ${first}`,
+    `have ${second.toUpperCase()}`,
+  ];
+  expect(parseFetchArgs(args)).toEqual({
+    wants: [first, second],
+    haves: [second, first],
+    done: false,
+    noProgress: false,
+    ofsDelta: false,
+  });
+});
+
+test("declines shallow and filtered fetches before using common ancestry", () => {
+  for (const capability of [
+    `shallow ${first}`,
+    "deepen 5",
+    "deepen-relative",
+    "filter blob:none",
+  ]) {
+    expect(parseFetchArgs([`want ${second}`, capability, "done"])).toBeNull();
+  }
+});
+
+test("malformed OIDs cannot turn into an empty or truncated request", () => {
+  expect(parseFetchArgs(["want abc"])).toBeNull();
+  expect(parseFetchArgs([`have ${first}x`])).toBeNull();
 });

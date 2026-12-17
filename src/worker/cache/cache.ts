@@ -34,8 +34,6 @@ export interface RequestMemo {
   repoId?: string;
   /** Object results by OID (git header removed) */
   objects?: Map<string, CachedObject | undefined>;
-  /** Parsed references for objects: commit -> [tree, parents], tree -> [entries] */
-  refs?: Map<string, string[]>;
   /** Active pack catalog snapshot for the current repo */
   packCatalog?: PackCatalogRow[];
   /** In-flight promise for the active pack catalog */

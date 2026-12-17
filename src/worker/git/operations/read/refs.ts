@@ -1,7 +1,8 @@
 import type { CacheContext } from "@/worker/cache";
 import type { HeadInfo, Ref } from "../types";
 import { getRepoStub, createLogger } from "@/worker/common";
-import { getLimiter } from "@/worker/git/operations/limits";
+import { countSubrequest, getLimiter } from "@/worker/git/operations/limits";
+import { HttpError, OID_RE } from "@/shared/web";
 
 // `cacheCtx` is optional so legacy callers without a request context still
 // work, but route handlers should always thread it so the DO RPC shares the
@@ -15,10 +16,16 @@ export async function getHeadAndRefs(
   const logger = createLogger(env.LOG_LEVEL, { service: "getHeadAndRefs", repoId });
   try {
     const limiter = getLimiter(cacheCtx);
-    return await limiter.run("do:get-head-and-refs", () => stub.getHeadAndRefs());
-  } catch (e) {
-    logger.debug("getHeadAndRefs:error", { error: String(e) });
-    return { head: undefined, refs: [] };
+    return await limiter.run("do:get-head-and-refs", () => {
+      if (!countSubrequest(cacheCtx)) {
+        logger.warn("refs:soft-budget-exhausted", { op: "do:get-head-and-refs" });
+      }
+      return stub.getHeadAndRefs();
+    });
+  } catch (error) {
+    // A transport failure must never become a cacheable empty repository.
+    logger.error("refs:load-failed", { error: String(error) });
+    throw new HttpError(503, "Repository references temporarily unavailable", { cause: error });
   }
 }
 
@@ -28,7 +35,7 @@ export async function resolveRef(
   refOrOid: string,
   cacheCtx?: CacheContext
 ): Promise<string | undefined> {
-  if (/^[0-9a-f]{40}$/i.test(refOrOid)) return refOrOid.toLowerCase();
+  if (OID_RE.test(refOrOid)) return refOrOid.toLowerCase();
   const { head, refs } = await getHeadAndRefs(env, repoId, cacheCtx);
   if (refOrOid === "HEAD" && head?.target) {
     const r = refs.find((x) => x.name === head.target);
