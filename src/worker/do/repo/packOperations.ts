@@ -144,12 +144,15 @@ export async function removePack(
       failedMessage: "failed-to-delete-ref-index",
     });
 
-    // Remove from pack catalog metadata
+    // Keep the superseded row until every artifact is gone. An idempotent
+    // retry still needs the row to establish that deletion is safe.
+    if (!result.deletedPack || !result.deletedIndex || !result.deletedRefs) {
+      log.warn("pack-removal-incomplete", { packKey: fullPackKey, ...result });
+      return result;
+    }
     await deletePackCatalogRows(db, [fullPackKey]);
     result.deletedMetadata = true;
-
-    result.removed =
-      result.deletedPack || result.deletedIndex || result.deletedRefs || result.deletedMetadata;
+    result.removed = true;
 
     log.info("pack-removal-complete", result);
   } catch (e) {

@@ -1,6 +1,7 @@
-import type { Head } from "./repoState";
+import { compactionDeleteKey, type Head } from "./repoState";
 import type { RepoActivity } from "@/worker/common";
 import type { PackCatalogRow } from "./db/schema";
+import type { ReceiveCommand } from "@/worker/git/operations/validation";
 
 import { DurableObject } from "cloudflare:workers";
 
@@ -24,11 +25,15 @@ import {
   type RequestCompactionResult,
   requestCompactionState,
   rearmCompactionQueueFromAlarm,
+  resolveCompactionPublication,
+  resolveReceivePublication,
+  type StagedPack,
   getActivePackCatalogSnapshot,
   getRepoActivitySnapshot,
 } from "./catalog";
 import { getRefs, setRefs, resolveHead, setHead, getHeadAndRefs } from "./refs";
 import { handleIdleAndMaintenance } from "./maintenance";
+import { retryPendingCompactionDeletes } from "./catalog/compaction/cleanup";
 import {
   debugState,
   debugCheckCommit,
@@ -96,6 +101,7 @@ export class RepoDurableObject extends DurableObject {
     this.logger.debug("alarm:start", {});
 
     await clearExpiredLeases(this.ctx, this.logger);
+    const pendingDeletes = await retryPendingCompactionDeletes(this.ctx, this.env, this.logger);
 
     if (
       await rearmCompactionQueueFromAlarm({ ctx: this.ctx, env: this.env, logger: this.logger })
@@ -103,7 +109,8 @@ export class RepoDurableObject extends DurableObject {
       return;
     }
 
-    await handleIdleAndMaintenance(this.ctx, this.env, this.logger);
+    // A pending deletion has its own alarm. Idle cleanup must not cancel it.
+    if (!pendingDeletes) await handleIdleAndMaintenance(this.ctx, this.env, this.logger);
     this.logger.debug("alarm:end", {});
   }
 
@@ -170,7 +177,7 @@ export class RepoDurableObject extends DurableObject {
 
   public async beginReceive() {
     await this.ensureAccessAndAlarm();
-    return await beginReceiveLease(this.ctx, this.logger);
+    return await this.ctx.storage.transaction(() => beginReceiveLease(this.ctx, this.logger));
   }
 
   public async abortReceive(token: string): Promise<boolean> {
@@ -180,40 +187,45 @@ export class RepoDurableObject extends DurableObject {
 
   public async finalizeReceive(args: {
     token: string;
-    commands: Array<{ oldOid: string; newOid: string; ref: string }>;
-    stagedPack?:
-      | {
-          packKey: string;
-          packBytes: number;
-          idxBytes: number;
-          objectCount: number;
-        }
-      | undefined;
+    commands: ReceiveCommand[];
+    stagedPack?: StagedPack;
   }) {
     await this.ensureAccessAndAlarm();
-    return await finalizeReceiveState({
-      ctx: this.ctx,
-      env: this.env,
-      token: args.token,
-      commands: args.commands,
-      stagedPack: args.stagedPack,
-      logger: this.logger,
+    // In this SQLite-backed DO, a storage transaction includes both the
+    // catalog DAL and DO KV. Keep all R2 and queue I/O outside publication.
+    return await this.ctx.storage.transaction(() =>
+      finalizeReceiveState({ ...args, ctx: this.ctx, env: this.env, logger: this.logger })
+    );
+  }
+
+  public async resolveReceivePublication(args: { token: string; packKey?: string }) {
+    const result = await this.ctx.storage.transaction(() =>
+      resolveReceivePublication(this.ctx, args.token, args.packKey)
+    );
+    this.logger.warn("receive:publication-resolved", {
+      packKey: args.packKey,
+      status: result.status,
     });
+    return result;
   }
 
   public async beginCompaction(): Promise<BeginCompactionResult> {
     await this.ensureAccessAndAlarm();
-    return await beginCompactionState({
-      ctx: this.ctx,
-      env: this.env,
-      prefix: this.prefix(),
-      logger: this.logger,
-    });
+    return await this.ctx.storage.transaction(() =>
+      beginCompactionState({
+        ctx: this.ctx,
+        env: this.env,
+        prefix: this.prefix(),
+        logger: this.logger,
+      })
+    );
   }
 
-  public async abortCompaction(token: string): Promise<boolean> {
+  public async abortCompaction(token: string, blockedPacksetVersion?: number): Promise<boolean> {
     await this.ensureAccessAndAlarm();
-    return await abortCompactionLease(this.ctx, token);
+    return await this.ctx.storage.transaction(() =>
+      abortCompactionLease(this.ctx, token, blockedPacksetVersion, this.logger)
+    );
   }
 
   public async commitCompaction(args: {
@@ -221,24 +233,28 @@ export class RepoDurableObject extends DurableObject {
     sourcePacks: PackCatalogRow[];
     targetTier: number;
     packsetVersion: number;
-    stagedPack: {
-      packKey: string;
-      packBytes: number;
-      idxBytes: number;
-      objectCount: number;
-    };
+    stagedPack: StagedPack;
   }): Promise<CommitCompactionResult> {
     await this.ensureAccessAndAlarm();
-    return await commitCompactionState({
-      ctx: this.ctx,
-      env: this.env,
-      token: args.token,
-      sourcePacks: args.sourcePacks,
-      targetTier: args.targetTier,
-      packsetVersion: args.packsetVersion,
-      stagedPack: args.stagedPack,
-      logger: this.logger,
+    return await this.ctx.storage.transaction(() =>
+      commitCompactionState({ ...args, ctx: this.ctx, env: this.env, logger: this.logger })
+    );
+  }
+
+  public async resolveCompactionPublication(args: { token: string; packKey: string }) {
+    const result = await this.ctx.storage.transaction(() =>
+      resolveCompactionPublication(this.ctx, args.token, args.packKey)
+    );
+    this.logger.warn("compaction:publication-resolved", {
+      packKey: args.packKey,
+      status: result.status,
     });
+    return result;
+  }
+
+  public async completeCompactionDelete(cleanupId: string): Promise<void> {
+    const cleared = await this.ctx.storage.delete(compactionDeleteKey(cleanupId));
+    this.logger.info("compaction:delete-acknowledged", { cleanupId, cleared });
   }
 
   public async previewCompaction(): Promise<PreviewCompactionResult> {

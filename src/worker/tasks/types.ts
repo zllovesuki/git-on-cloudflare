@@ -16,6 +16,8 @@ export const CompactionDeleteQueueMessageSchema = z.object({
   kind: z.literal("compaction-delete"),
   doId: z.string(),
   repoId: z.string().optional(),
+  // Older messages predate durable deletion acknowledgements.
+  cleanupId: z.string().optional(),
   packKeys: z.array(z.string()),
 });
 

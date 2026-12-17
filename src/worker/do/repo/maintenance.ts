@@ -12,6 +12,9 @@ import { asTypedStorage } from "./repoState";
 import { getDb } from "./db/client";
 import { getActivePackCatalogCount } from "./db";
 import { doPrefix } from "@/worker/keys";
+import { countSubrequest, getLimiter } from "@/worker/git/operations/limits";
+import type { MemoContext } from "@/worker/cache";
+import { getRepoActivitySnapshot } from "./catalog/activity";
 import { ensureScheduled } from "./scheduler";
 import { getConfig } from "./repoConfig";
 
@@ -126,62 +129,53 @@ async function clearIdleAlarm(ctx: DurableObjectState, logger?: Logger): Promise
 }
 
 /**
- * Performs complete cleanup of an idle repository.
- * Deletes all DO storage and purges the R2 mirror.
- * @param ctx - Durable Object state context
- * @param env - Worker environment
- * @param logger - Logger instance
+ * R2 listing yields to other RPCs. Check for a new receive after each list
+ * before deleting its results, and again before clearing the local metadata.
+ * A receive that starts after a check gets a fresh, immutable pack key which
+ * cannot be in the batch we already listed.
  */
 async function performIdleCleanup(
   ctx: DurableObjectState,
   env: Env,
   logger?: Logger
 ): Promise<void> {
-  const storage = ctx.storage;
-
-  // Purge DO storage. The 2026-05-13 compatibility date includes
-  // `delete_all_deletes_alarm`, so this also clears any pending alarm.
-  try {
-    await storage.deleteAll();
-  } catch (e) {
-    logger?.error("cleanup:delete-storage-failed", { error: String(e) });
+  const store = asTypedStorage<RepoStateSchema>(ctx.storage);
+  const { idleMs } = getConfig(env);
+  async function stillEmptyAndIdle(): Promise<boolean> {
+    const activity = await getRepoActivitySnapshot(ctx);
+    const lastAccess = await store.get("lastAccessMs");
+    const decision = await decideIdleCleanup(ctx, idleMs, lastAccess, Date.now());
+    if (activity.state === "idle" && decision.kind === "empty-idle") return true;
+    logger?.info("cleanup:interrupted", { activity: activity.state, decision: decision.kind });
+    await ensureScheduled(ctx, env);
+    return false;
   }
 
-  // Purge R2 mirror
-  const prefix = doPrefix(ctx.id.toString());
-  await purgeR2Mirror(env, prefix, logger);
-}
-
-/**
- * Purges all R2 objects under this DO's prefix.
- * Continues even if individual deletes fail.
- * @param env - Worker environment
- * @param prefix - Repository prefix (do/<id>)
- * @param logger - Logger instance
- */
-async function purgeR2Mirror(env: Env, prefix: string, logger?: Logger): Promise<void> {
+  const prefix = `${doPrefix(ctx.id.toString())}/`;
+  const budget: MemoContext = {};
+  const limiter = getLimiter(budget);
   try {
-    const pfx = `${prefix}/`;
-    let cursor: string | undefined = undefined;
-
+    let cursor: string | undefined;
     do {
-      const res: R2Objects = await env.REPO_BUCKET.list({ prefix: pfx, cursor });
-      const objects: R2Object[] = (res && res.objects) || [];
-
-      for (const obj of objects) {
-        try {
-          await env.REPO_BUCKET.delete(obj.key);
-        } catch (e) {
-          logger?.warn("cleanup:delete-r2-object-failed", {
-            key: obj.key,
-            error: String(e),
-          });
-        }
+      if (!countSubrequest(budget, 2)) {
+        logger?.warn("cleanup:purge-budget-exhausted", { prefix });
+        await ensureScheduled(ctx, env);
+        return;
       }
-
+      const res = await limiter.run("r2:list-idle", () => env.REPO_BUCKET.list({ prefix, cursor }));
+      if (!(await stillEmptyAndIdle())) return;
+      if (res.objects.length) {
+        const keys = res.objects.map((obj) => obj.key);
+        await limiter.run("r2:delete-idle", () => env.REPO_BUCKET.delete(keys));
+        logger?.info("cleanup:purged-batch", { prefix, count: keys.length });
+      }
       cursor = res.truncated ? res.cursor : undefined;
     } while (cursor);
+    if (!(await stillEmptyAndIdle())) return;
+    // The compatibility date includes `delete_all_deletes_alarm`.
+    await ctx.storage.deleteAll();
   } catch (e) {
-    logger?.error("cleanup:purge-r2-failed", { error: String(e) });
+    logger?.error("cleanup:purge-failed", { error: String(e) });
+    await ensureScheduled(ctx, env);
   }
 }

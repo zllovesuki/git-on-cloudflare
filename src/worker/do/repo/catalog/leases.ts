@@ -74,11 +74,30 @@ export async function abortReceiveLease(ctx: DurableObjectState, token: string):
 
 export async function abortCompactionLease(
   ctx: DurableObjectState,
-  token: string
+  token: string,
+  blockedPacksetVersion?: number,
+  logger?: Logger
 ): Promise<boolean> {
   const store = asTypedStorage<RepoStateSchema>(ctx.storage);
   const existing = await store.get("compactLease");
   if (!existing || existing.token !== token) return false;
+  if (blockedPacksetVersion !== undefined) {
+    // A receive may have queued a different window while this rewrite ran.
+    // Consume only the request that was actually found to be blocked.
+    const wantedAt = await store.get("compactionWantedAt");
+    const currentVersion = await store.get("packsetVersion");
+    if (
+      wantedAt !== undefined &&
+      wantedAt <= existing.createdAt &&
+      existing.expiresAt > Date.now() &&
+      currentVersion === blockedPacksetVersion
+    ) {
+      await store.delete("compactionWantedAt");
+      logger?.warn("compaction:blocked-cleared", { blockedPacksetVersion });
+    } else {
+      logger?.debug("compaction:blocked-stale", { currentVersion, blockedPacksetVersion });
+    }
+  }
   await store.delete("compactLease");
   return true;
 }

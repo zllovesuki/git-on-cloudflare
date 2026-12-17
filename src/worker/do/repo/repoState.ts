@@ -1,3 +1,6 @@
+import type { ReceivePublication } from "./catalog/receive";
+import type { CompactionPublication } from "./catalog/compaction/plan";
+
 // Typed schema for Repo Durable Object storage
 // Provides a light wrapper to get strong typing on storage keys/values in tests and code.
 
@@ -11,6 +14,11 @@ export type RepoLease = {
   expiresAt: number;
 };
 
+export type PendingCompactionDelete = {
+  result: CompactionPublication;
+  retryAt: number;
+};
+
 export type RepoStateSchema = {
   refs: Ref[];
   head: Head;
@@ -18,7 +26,13 @@ export type RepoStateSchema = {
   packsetVersion: number;
   nextPackSeq: number;
   receiveLease: RepoLease | undefined;
+  lastReceivePublication: {
+    token: string;
+    packKey?: string;
+    result: ReceivePublication;
+  };
   compactLease: RepoLease | undefined;
+  [key: `compaction-delete:${string}`]: PendingCompactionDelete;
   compactionWantedAt: number | undefined;
   lastAccessMs: number;
 } & Record<ObjKey, Uint8Array | ArrayBuffer>;
@@ -45,4 +59,10 @@ export function asTypedStorage<S>(storage: DurableObjectStorage): TypedStorage<S
 // Key helpers for template-literal key families
 export function objKey(oid: string): ObjKey {
   return `obj:${oid}` as ObjKey;
+}
+
+export const COMPACTION_DELETE_PREFIX = "compaction-delete:";
+
+export function compactionDeleteKey(token: string): `compaction-delete:${string}` {
+  return `${COMPACTION_DELETE_PREFIX}${token}`;
 }

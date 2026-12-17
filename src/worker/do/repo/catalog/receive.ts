@@ -1,5 +1,6 @@
 import type { Logger } from "@/worker/common/logger";
-import type { RepoStateSchema } from "../repoState";
+import type { Head, Ref, RepoStateSchema } from "../repoState";
+import type { StagedPack } from "./shared";
 
 import { asTypedStorage } from "../repoState";
 import {
@@ -9,18 +10,21 @@ import {
   type ReceiveStatus,
   validateReceiveCommands,
 } from "@/worker/git/operations/validation";
-import { getDb, listActivePackCatalog, upsertPackCatalogRow } from "../db";
+import { receivePackKey } from "@/worker/keys";
+import { getDb, getPackCatalogRow, listActivePackCatalog, upsertPackCatalogRow } from "../db";
+import { activeLeaseOrUndefined } from "./activity";
 import { DEFAULT_HEAD, bumpPacksetVersion, ensureRepoMetadataDefaults } from "./shared";
 import { scheduleCompactionWake, selectCompactionWork } from "./compaction/plan";
 
+export type ReceivePublication = {
+  status: "committed";
+  changed: boolean;
+  empty: boolean;
+  shouldQueueCompaction: boolean;
+};
+
 export type FinalizeReceiveResult =
-  | {
-      status: "committed";
-      statuses: ReceiveStatus[];
-      changed: boolean;
-      empty: boolean;
-      shouldQueueCompaction: boolean;
-    }
+  | (ReceivePublication & { statuses: ReceiveStatus[] })
   | {
       status: "ref_conflict";
       statuses: ReceiveStatus[];
@@ -28,19 +32,11 @@ export type FinalizeReceiveResult =
     }
   | {
       status: "lease_mismatch";
+      cleanupAllowed: boolean;
       message: string;
     };
 
-function resolveHeadAfterReceive(args: {
-  storedHead:
-    | {
-        target: string;
-        oid?: string;
-        unborn?: boolean;
-      }
-    | undefined;
-  refs: Array<{ name: string; oid: string }>;
-}) {
+function resolveHeadAfterReceive(args: { storedHead: Head | undefined; refs: Ref[] }): Head {
   const target = args.storedHead?.target || DEFAULT_HEAD.target;
   const match = args.refs.find((ref) => ref.name === target);
   if (match) {
@@ -54,23 +50,25 @@ export async function finalizeReceiveState(args: {
   env: Env;
   token: string;
   commands: ReceiveCommand[];
-  stagedPack?:
-    | {
-        packKey: string;
-        packBytes: number;
-        idxBytes: number;
-        objectCount: number;
-      }
-    | undefined;
+  stagedPack?: StagedPack;
   logger?: Logger;
 }): Promise<FinalizeReceiveResult> {
   const store = asTypedStorage<RepoStateSchema>(args.ctx.storage);
   await ensureRepoMetadataDefaults(store);
 
-  const lease = await store.get("receiveLease");
+  // Alarms can be delayed. Ownership expires at the deadline even when the
+  // stored token has not yet been swept.
+  const lease = activeLeaseOrUndefined(await store.get("receiveLease"), Date.now());
   if (!lease || lease.token !== args.token) {
+    // A stale token can also be a replay of a successful publication.
+    const packKey = args.stagedPack?.packKey;
+    const cleanupAllowed =
+      packKey === receivePackKey(args.ctx.id.toString(), args.token) &&
+      !(await getPackCatalogRow(getDb(args.ctx.storage), packKey));
+    args.logger?.warn("receive:finalize-lease-mismatch", { packKey, cleanupAllowed });
     return {
       status: "lease_mismatch",
+      cleanupAllowed,
       message: "Receive lease is no longer active for this request.",
     };
   }
@@ -151,6 +149,19 @@ export async function finalizeReceiveState(args: {
   await store.put("refs", nextRefs);
   await store.put("head", nextHead);
   await store.put("refsVersion", nextRefsVersion);
+  // A caller that lost the RPC reply must be able to recover even a refs-only
+  // commit. Retain one small receipt, independent of the number of ref updates.
+  const result: ReceivePublication = {
+    status: "committed",
+    changed: args.commands.length > 0,
+    empty: nextRefs.length === 0,
+    shouldQueueCompaction,
+  };
+  await store.put("lastReceivePublication", {
+    token: args.token,
+    packKey: args.stagedPack?.packKey,
+    result,
+  });
   await store.delete("receiveLease");
 
   args.logger?.info("receive:finalize-committed", {
@@ -161,11 +172,5 @@ export async function finalizeReceiveState(args: {
     shouldQueueCompaction,
   });
 
-  return {
-    status: "committed",
-    statuses,
-    changed: args.commands.length > 0,
-    empty: nextRefs.length === 0,
-    shouldQueueCompaction,
-  };
+  return { ...result, statuses };
 }

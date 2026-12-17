@@ -105,16 +105,19 @@ export type BeginCompactionResult =
       message: string;
     };
 
+export type CompactionPublication = {
+  status: "committed";
+  packCatalogVersion: number;
+  shouldRequeue: boolean;
+  supersededPackKeys: string[];
+  targetPackKey: string;
+};
+
 export type CommitCompactionResult =
-  | {
-      status: "committed";
-      packCatalogVersion: number;
-      shouldRequeue: boolean;
-      supersededPackKeys: string[];
-      targetPackKey: string;
-    }
+  | CompactionPublication
   | {
       status: "retry";
+      cleanupAllowed: boolean;
       reason: "receive-active" | "lease-mismatch" | "packset-changed" | "source-changed";
       message: string;
     };

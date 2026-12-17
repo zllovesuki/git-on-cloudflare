@@ -30,8 +30,16 @@ export function validateReceiveCommands(
 ): ReceiveStatus[] {
   const refMap = new Map(currentRefs.map((ref) => [ref.name, ref.oid] as const));
   const statuses: ReceiveStatus[] = [];
+  const updated = new Set<string>();
 
   for (const command of commands) {
+    // No two updates may both claim the same old value and then overwrite
+    // one another when the batch is applied.
+    if (updated.has(command.ref)) {
+      statuses.push({ ref: command.ref, ok: false, msg: "duplicate update" });
+      continue;
+    }
+    updated.add(command.ref);
     const current = refMap.get(command.ref);
     const isZeroOld = ZERO_OID_RE.test(command.oldOid);
     const isZeroNew = ZERO_OID_RE.test(command.newOid);

@@ -17,6 +17,16 @@ export function r2PackKey(prefix: string, name: string): string {
   return `${prefix}/objects/pack/${name}`;
 }
 
+// Publication recovery can authorize cleanup only for the immutable key minted
+// for this lease. Keep the Worker and DO on the same key derivation.
+export function receivePackKey(doId: string, token: string): string {
+  return r2PackKey(doPrefix(doId), `pack-rx-${token}.pack`);
+}
+
+export function compactionPackKey(doId: string, token: string): string {
+  return r2PackKey(doPrefix(doId), `pack-cmp-${token}.pack`);
+}
+
 // Given a .pack key, return its matching .idx key
 export function packIndexKey(packKey: string): string {
   return packKey.replace(/\.pack$/, ".idx");

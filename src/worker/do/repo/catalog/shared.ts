@@ -7,8 +7,11 @@ export const COMPACT_LEASE_TTL_MS = 20 * 60_000;
 export const LEASE_RETRY_AFTER_SECONDS = 10;
 export const COMPACTION_REARM_DELAY_MS = 60_000;
 export const COMPACTION_WAKE_DELAY_MS = 5_000;
+export const COMPACTION_DELETE_DELAY_SECONDS = 60;
 export const DEFAULT_HEAD: Head = { target: "refs/heads/main", unborn: true };
 export const IDX_HEADER_LEN = 8 + 256 * 4;
+
+export type StagedPack = Pick<PackCatalogRow, "packKey" | "packBytes" | "idxBytes" | "objectCount">;
 
 export type BeginReceiveResult =
   | { ok: false; retryAfter: number }
